@@ -1,0 +1,6 @@
+django>=6.1
+djangorestframework
+djangorestframework-simplejwt
+django-cors-headers
+celery
+redis
