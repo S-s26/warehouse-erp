@@ -1,104 +1,150 @@
+"""
+users/serializers.py
+
+Input validation and output formatting serializers for auth, Business onboarding,
+Customer profiles, Addresses, and Staff creation/duty updates.
+"""
+
+import re
 from rest_framework import serializers
-from django.contrib.auth import authenticate
-from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
-from .models import CustomUser, CustomerProfile, Address
+from .models import Address, Business, CustomerProfile, CustomUser
 
-class UserRegistrationSerializer(serializers.ModelSerializer):
-    """
-    Serializer for handling user registration.
-    ModelSerializer automatically creates fields based on the CustomUser model.
-    """
-    # Write-only fields for passwords so they are not returned in the API response.
-    password = serializers.CharField(write_only=True, required=True, style={'input_type': 'password'})
-    password2 = serializers.CharField(write_only=True, required=True, style={'input_type': 'password'})
 
+def _validate_six_digit_pincode(value):
+    if not re.fullmatch(r"\d{6}", str(value).strip()):
+        raise serializers.ValidationError("Pincode must be exactly 6 digits.")
+    return str(value).strip()
+
+
+class BusinessSerializer(serializers.ModelSerializer):
     class Meta:
-        model = CustomUser
-        # Specifying exactly which fields to accept/return
-        fields = ('username', 'email', 'first_name', 'last_name', 'role', 'password', 'password2')
+        model = Business
+        fields = ("id", "name", "slug", "gstin", "registered_state", "registered_address", "is_active", "created_at")
+        read_only_fields = ("id", "is_active", "created_at")
+
+
+class BusinessRegistrationSerializer(serializers.Serializer):
+    """Validates Business Tenant + Business Admin owner onboarding (FR-MGR-00)."""
+
+    business_name = serializers.CharField(max_length=200)
+    slug = serializers.SlugField(max_length=120)
+    gstin = serializers.CharField(max_length=20, required=False, allow_blank=True, allow_null=True)
+    registered_state = serializers.CharField(max_length=100)
+    registered_address = serializers.CharField()
+
+    username = serializers.CharField(max_length=150)
+    email = serializers.EmailField()
+    first_name = serializers.CharField(max_length=150, required=False, allow_blank=True, default="")
+    last_name = serializers.CharField(max_length=150, required=False, allow_blank=True, default="")
+    password = serializers.CharField(write_only=True, min_length=8)
+
+    def validate_slug(self, value):
+        if Business.objects.filter(slug=value).exists():
+            raise serializers.ValidationError("This business slug is already registered.")
+        return value
+
+    def validate_email(self, value):
+        if CustomUser.objects.filter(email=value).exists():
+            raise serializers.ValidationError("An account with this email already exists.")
+        return value
+
+    def validate_username(self, value):
+        if CustomUser.objects.filter(username=value).exists():
+            raise serializers.ValidationError("This username is already taken.")
+        return value
+
+
+class CustomerRegistrationSerializer(serializers.Serializer):
+    """Validates B2C / B2B customer registration (FR-CUST-01)."""
+
+    username = serializers.CharField(max_length=150)
+    email = serializers.EmailField()
+    password = serializers.CharField(write_only=True, min_length=8)
+    password2 = serializers.CharField(write_only=True)
+    first_name = serializers.CharField(max_length=150, required=False, allow_blank=True, default="")
+    last_name = serializers.CharField(max_length=150, required=False, allow_blank=True, default="")
+    phone_number = serializers.CharField(max_length=20, required=False, allow_blank=True, allow_null=True)
+    account_type = serializers.ChoiceField(
+        choices=CustomerProfile.AccountType.choices,
+        default=CustomerProfile.AccountType.PERSONAL,
+    )
+    company_name = serializers.CharField(max_length=255, required=False, allow_blank=True, allow_null=True)
+    tax_id = serializers.CharField(max_length=50, required=False, allow_blank=True, allow_null=True)
 
     def validate(self, attrs):
-        # Custom validation to ensure passwords match.
-        if attrs['password'] != attrs['password2']:
-            # Raising a ValidationError tells DRF to return a 400 Bad Request to the user.
-            raise serializers.ValidationError({"password": "Password fields didn't match."})
+        if attrs["password"] != attrs["password2"]:
+            raise serializers.ValidationError({"password": "Passwords do not match."})
+        if CustomUser.objects.filter(email=attrs["email"]).exists():
+            raise serializers.ValidationError({"email": "An account with this email already exists."})
+        if CustomUser.objects.filter(username=attrs["username"]).exists():
+            raise serializers.ValidationError({"username": "This username is already taken."})
         return attrs
 
-    def create(self, validated_data):
-        # Pop out the extra password field before saving
-        validated_data.pop('password2')
-        # Use create_user to properly hash the password; DO NOT use .save() for passwords!
-        user = CustomUser.objects.create_user(
-            username=validated_data['username'],
-            email=validated_data['email'],
-            password=validated_data['password'],
-            first_name=validated_data.get('first_name', ''),
-            last_name=validated_data.get('last_name', ''),
-            role=validated_data.get('role', CustomUser.Role.CUSTOMER)
-        )
-        return user
 
+class LoginSerializer(serializers.Serializer):
+    """Accepts either username or email as identifier."""
 
-class UserLoginSerializer(serializers.Serializer):
-    """
-    Simple serializer for login payload.
-    Since we only need email and password, we inherit from standard Serializer, not ModelSerializer.
-    """
-    email = serializers.EmailField()
+    username = serializers.CharField(max_length=150)
     password = serializers.CharField(write_only=True)
 
 
-class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
-    """
-    Customizing the SimpleJWT token serializer to include user role in the response payload.
-    """
-    def validate(self, attrs):
-        # Get the standard data (access/refresh tokens) from SimpleJWT
-        data = super().validate(attrs)
-        
-        # Add custom data to the response (not just the token payload, but the JSON response itself)
-        data['role'] = self.user.role
-        data['email'] = self.user.email
-        data['username'] = self.user.username
-        
-        return data
-
-
-class UserProfileSerializer(serializers.ModelSerializer):
-    """
-    Read-only serializer for displaying user details.
-    """
-    class Meta:
-        model = CustomUser
-        fields = ('id', 'username', 'email', 'first_name', 'last_name', 'role')
-        # Setting fields to read_only prevents users from updating them through this serializer.
-        read_only_fields = ('id', 'username', 'email', 'role')
-
-
-class CustomerProfileSerializer(serializers.ModelSerializer):
-    """
-    Serializer for CustomerProfile model.
-    """
-    # Nested serializer to include the user's basic info inside the profile response.
-    # read_only=True means we won't try to create a user when creating a profile.
-    user_details = UserProfileSerializer(source='user', read_only=True)
-
-    class Meta:
-        model = CustomerProfile
-        fields = ('id', 'user', 'user_details', 'phone_number', 'tax_id', 'company_name')
-        read_only_fields = ('id', 'user')
+class CustomerProfileUpdateSerializer(serializers.Serializer):
+    first_name = serializers.CharField(max_length=150, required=False)
+    last_name = serializers.CharField(max_length=150, required=False)
+    phone_number = serializers.CharField(max_length=20, required=False, allow_blank=True, allow_null=True)
+    account_type = serializers.ChoiceField(choices=CustomerProfile.AccountType.choices, required=False)
+    company_name = serializers.CharField(max_length=255, required=False, allow_blank=True, allow_null=True)
+    tax_id = serializers.CharField(max_length=50, required=False, allow_blank=True, allow_null=True)
 
 
 class AddressSerializer(serializers.ModelSerializer):
-    """
-    Serializer for the Address model.
-    """
     class Meta:
         model = Address
-        fields = ('id', 'address_type', 'street', 'city', 'state', 'zip_code', 'country', 'created_at', 'updated_at')
-        read_only_fields = ('id', 'created_at', 'updated_at')
+        fields = (
+            "id", "label", "address_type", "recipient_name", "phone",
+            "street", "city", "state", "pincode", "country", "is_default",
+            "created_at", "updated_at",
+        )
+        read_only_fields = ("id", "created_at", "updated_at")
 
-    def create(self, validated_data):
-        # Automatically assign the logged-in user as the owner of the address.
-        # We pass 'user' in from the ViewSet's perform_create method.
-        return Address.objects.create(**validated_data)
+    def validate_pincode(self, value):
+        return _validate_six_digit_pincode(value)
+
+
+class StaffCreateSerializer(serializers.Serializer):
+    """Used by BUSINESS_ADMIN and WAREHOUSE_MANAGER to onboard floor staff (FR-MGR-13)."""
+
+    username = serializers.CharField(max_length=150)
+    email = serializers.EmailField()
+    password = serializers.CharField(write_only=True, min_length=6)
+    first_name = serializers.CharField(max_length=150, required=False, allow_blank=True, default="")
+    last_name = serializers.CharField(max_length=150, required=False, allow_blank=True, default="")
+    role = serializers.ChoiceField(
+        choices=[
+            CustomUser.Role.WAREHOUSE_MANAGER,
+            CustomUser.Role.SUPERVISOR,
+            CustomUser.Role.WORKER,
+        ]
+    )
+    warehouse_id = serializers.IntegerField()
+    worker_duty = serializers.ChoiceField(
+        choices=["NONE", "RECEIVER", "PICKER", "BOTH"],
+        default="NONE",
+    )
+
+    def validate(self, attrs):
+        if CustomUser.objects.filter(username=attrs["username"]).exists():
+            raise serializers.ValidationError({"username": "Username already exists."})
+        if CustomUser.objects.filter(email=attrs["email"]).exists():
+            raise serializers.ValidationError({"email": "Email already exists."})
+        if attrs["role"] == CustomUser.Role.WORKER and attrs["worker_duty"] == "NONE":
+            raise serializers.ValidationError({"worker_duty": "Workers must be assigned RECEIVER, PICKER, or BOTH."})
+        return attrs
+
+
+class StaffUpdateSerializer(serializers.Serializer):
+    """Switch worker duties (RECEIVER/PICKER/BOTH) or activate/deactivate staff."""
+
+    worker_duty = serializers.ChoiceField(choices=["NONE", "RECEIVER", "PICKER", "BOTH"], required=False)
+    is_active = serializers.BooleanField(required=False)
+    warehouse_id = serializers.IntegerField(required=False)

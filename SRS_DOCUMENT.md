@@ -6,10 +6,10 @@
 ### Document Control & Sign-Off
 | Field | Details |
 |---|---|
-| **Document ID** | SRS-WHERP-2026-V4.0 |
+| **Document ID** | SRS-WHERP-2026-V5.3 |
 | **Product Name** | Multi-Tenant Distributed Warehouse ERP & Fulfillment Platform |
 | **Document Type** | Client & Engineering Software Requirements Specification |
-| **Status** | Draft for Stakeholder Review & Sign-Off |
+| **Status** | Production-Ready Specification (Contradiction-Free Baseline) |
 | **Scale Target** | Multi-Tenant SaaS: 1,000+ Active Warehouse Staff & 50,000+ Concurrent Customers |
 | **Portals Covered** | 1. Customer Storefront Portal<br>2. Business Admin, Manager & Supervisor Portal<br>3. Warehouse Floor App (`Receiver`, `Picker`, `Supervisor` & `Manager`) |
 
@@ -25,7 +25,8 @@
 7. [Automated Background Processes](#7-automated-background-processes)
 8. [External Hardware & Software Interfaces](#8-external-hardware--software-interfaces)
 9. [Non-Functional Requirements (Performance, Security & Usability)](#9-non-functional-requirements-performance-security--usability)
-10. [Acceptance Checklist & Stakeholder Sign-Off](#10-acceptance-checklist--stakeholder-sign-off)
+10. [Delivery Phasing Roadmap (Phase 1 MVP vs Phase 2 Full Enterprise)](#10-delivery-phasing-roadmap-phase-1-mvp-vs-phase-2-full-enterprise)
+11. [Acceptance Checklist & Stakeholder Sign-Off](#11-acceptance-checklist--stakeholder-sign-off)
 
 ---
 
@@ -93,22 +94,22 @@ These rules apply across the entire product without exception:
   - **Pincode Buyability Gate:** Entering a 6-digit **Delivery Pincode** determines whether the product can actually be delivered and purchased at that location. `Buy Now` / `Checkout` is enabled **ONLY** if an active warehouse serving that pincode holds `Available Stock > 0`.
 - **BR-02 (Strict Warehouse Privacy on Customer Portal):** Customers MUST **NEVER** see which internal warehouse hub, warehouse ID, bin location, or city depot their product was routed to (`assigned_warehouse` is strictly internal). Customers only see consumer-facing statuses (`"In Stock for Pincode 110001"`, `"Estimated Delivery: 2 Days"`, `"Packed"`, `"Shipped"`).
 - **BR-03 (High-Speed Catalog Reads):** Global stock visibility and pincode buyability checks during browsing MUST read from the fast in-memory tenant-scoped cache (Redis) so 50,000+ concurrent shoppers never overload the database.
-- **BR-04 (Internal Warehouse Selection & Multi-Item Cart Routing Rule):**
-  - Routing always evaluates warehouses belonging strictly to the product's owning `Business` (`tenant_id`).
-  - **Single-Hub First Rule:** For items from the same Business, check serviceable warehouses for the customer's pincode in distance priority order (`Priority 1 -> Priority 2 -> ...`) to find the **nearest single warehouse** containing ALL requested items.
-  - **Split-Shipment Fallback Rule:** If items sit in different warehouses (or belong to different Businesses in a multi-seller cart), the system splits the checkout cleanly into separate internal sub-orders/shipments and informs the customer (`"Items will arrive in 2 shipments"`) without revealing internal warehouse names.
-- **BR-05 (Two-Phase Payment Reservation — 10-Minute Soft-Hold):**
-  - Clicking **"Proceed to Pay"** locks the requested quantity in the `Reserved` pool for **10 minutes (600 seconds)**.
-  - While locked, no other customer can reserve those same units.
-  - If payment fails or the 10-minute timer expires (customer closes browser), the lock expires and the units automatically return to `Available Stock`.
-  - If a payment gateway confirms payment **after** the 10-minute lock expired AND another customer already bought those units, the system MUST NOT oversell or crash — it MUST automatically initiate a **100% Refund** and mark the order `AUTO_REFUNDED_EXPIRED`.
+- **BR-04 (Single-Business Cart, Hidden Routing & Sub-Shipment Rule):**
+  - **Cart Scope (Phase 1):** One shopping cart checkout contains products from **one Business (Seller)** at a time (if a buyer tries adding an item from Business B while holding Business A items, UI prompts to checkout or clear cart first). This keeps Indian GST billing and payment settlement 100% clean. *(Phase 2 adds multi-seller checkout groups creating 1 Order + 1 Invoice per Business).*
+  - **Single-Hub First Rule:** For all items in the cart, check active serviceable warehouses of that Business for the customer's pincode (`Priority 1 -> Priority 2 -> ...`) to find the **nearest single warehouse** containing ALL items.
+  - **Split-Shipment Fallback Rule:** If items sit in different warehouses of that Business, create **1 Parent `Order`** internally split into multiple hidden **`FulfillmentShipment`s** (`Shipment A` from Hub 1, `Shipment B` from Hub 2) and show `"Items will arrive in 2 shipments"` without revealing warehouse names. Each `FulfillmentShipment` independently calculates Indian GST (`CGST+SGST` vs `IGST` from its Dispatch State vs Customer State) and generates its own downloadable Tax Invoice PDF once packed.
+- **BR-05 (Two-Phase Payment Reservation — 10-Minute Soft-Hold & Zero Gap Race Protection):**
+  - Clicking **"Proceed to Pay"** creates an Order in `AWAITING_PAYMENT` with `expires_at = now + 10 mins` and locks quantity in Redis `Reserved` (`available - qty`, `reserved + qty`).
+  - **Payment Failure Does NOT Cancel Lock:** If payment fails (wrong OTP / bank decline), the order **stays in `AWAITING_PAYMENT`** until `expires_at` so the customer can **1-Click Retry Payment** without losing their held stock (unless they click `"Cancel Checkout"`).
+  - **Zero Redis-vs-Cron Gap Rule:** PostgreSQL `Order.status == 'AWAITING_PAYMENT'` (locked via `SELECT FOR UPDATE`) is the authoritative hold state — NOT raw Redis TTL alone! Even if a Redis hint key expires slightly before the 60s cleanup cron (`BG-02`), as long as `Order.status == 'AWAITING_PAYMENT'`, the stock is still safely held in Redis `Reserved` for that order, so a webhook arriving during that window **always succeeds cleanly without false refunds**. Only if `BG-02` has already flipped the order to `CANCELLED_EXPIRED` does a late webhook trigger `AUTO_REFUNDED_EXPIRED` (if sold out).
 - **BR-06 (Zero Negative Stock):** At no point can `Available Stock` or `Physical Stock` of any SKU in any warehouse drop below `0`.
 - **BR-07 (Immutable Ledger):** No role (including Business Admin) can edit (`UPDATE`) or delete (`DELETE`) a historical `StockMovement` record. Mistakes can only be fixed via a compensating `ADJUSTMENT` record with a mandatory reason.
-- **BR-08 (Price Locking):** Order items permanently record `unit_price` at checkout time. Later catalog edits never alter historical orders or invoices.
-- **BR-09 (Order State Machine, Customer Cutoff & Manager Cancellation):**
-  - Allowed statuses: `AWAITING_PAYMENT` $\rightarrow$ `PAID` $\rightarrow$ `PICKING` $\rightarrow$ `PACKED` $\rightarrow$ `SHIPPED` $\rightarrow$ `DELIVERED` (plus `CANCELLED_BY_CUSTOMER`, `CANCELLED_BY_MANAGER`, `AUTO_REFUNDED_EXPIRED`, `RETURN_REQUESTED`, `RETURNED`).
-  - **Customer Cancellation:** Allowed only up to `PICKING`; blocked once `PACKED` (physically sealed).
-  - **Manager / Business Admin Cancellation:** Permitted on any unshipped order (`AWAITING_PAYMENT`, `PAID`, `PICKING`, `EXCEPTION_HOLD`, and even `PACKED` prior to courier `SHIPPED` handover) with a **mandatory cancellation reason**, triggering **100% auto-refund** and safe stock handling.
+- **BR-08 (Price Locking):** Order items permanently record `unit_price` and GST rate at checkout time. Later catalog edits never alter historical orders or invoices.
+- **BR-09 (Shipment State Machine, Cancellation Cutoff & Put-Back Rule):**
+  - **Parent Order vs Child FulfillmentShipments:** When an Order is paid, each assigned warehouse gets a **`FulfillmentShipment`**. Operational fulfillment states (`PAID` $\rightarrow$ `PICKING` $\rightarrow$ `PACKED` $\rightarrow$ `SHIPPED` $\rightarrow$ `DELIVERED`, plus `EXCEPTION_HOLD`) track independently per `FulfillmentShipment` so multiple warehouses can pick/pack split orders in parallel! Parent `Order.status` derives automatically from its shipments (`AWAITING_PAYMENT`, `PAID`, `IN_PROGRESS`, `PARTIALLY_SHIPPED`, `DELIVERED`, `CANCELLED_*`, `AUTO_REFUNDED_EXPIRED`).
+  - **Full-Order Cancellation Only (Pre-Ship):** Cancellations apply to the **entire Order** (no partial pre-ship cancellation in Phase 1; partial item claims happen via post-delivery Returns).
+  - **Customer Cancellation Cutoff:** Permitted ONLY while `AWAITING_PAYMENT` or `PAID` (before a Picker claims it for `PICKING`). Once `PICKING` starts, self-cancel is locked cleanly.
+  - **Manager / Business Admin Force-Cancellation:** Permitted on any unshipped order (`AWAITING_PAYMENT`, `PAID`, `PICKING`, `EXCEPTION_HOLD`, `PACKED`) with a **mandatory reason** -> auto-refunds customer. If cancelled while `PICKING` or `PACKED`, Picker App immediately blocks the next scan (`409 ORDER_CANCELLED`) and creates a **Put-Back-to-Bin Task** for any already-picked items!
 - **BR-10 (Strict Multi-Tenant & Warehouse Isolation):** Business A's catalog, stock, staff, and orders are 100% isolated from Business B (`business_id / tenant_id` boundary). Inside a Business, Managers, Supervisors, and Workers assigned to Warehouse A cannot access Warehouse B's data.
 - **BR-11 (Manager-Scheduled Inbound & Strict Barcode Verification):**
   - Receivers at the Gate can ONLY receive products listed on an **Expected Inbound Shipment (ASN/PO)** scheduled by the Manager/Admin. Floor workers cannot invent random products or overwrite catalog barcodes.
@@ -117,6 +118,7 @@ These rules apply across the entire product without exception:
 - **BR-12 (3-Strike Anti-Error Put-Away Lock):** During shelf put-away, Receiver MUST scan both the **Shelf Bin QR** and **1 Product Box** from the segregated batch. Until a valid match is scanned, placement is blocked. On **3 consecutive mismatched scans**, the batch **locks automatically** and alerts the Supervisor/Manager for physical inspection and unlock.
 - **BR-13 (Maker-Checker Spot Verification Before Going Live):** Stock unloaded at the Gate (`Pending Put-Away`) or placed on a shelf (`Pending Verification`) is **NOT** shown as `In Stock` to customers. Stock enters the `StockMovement` Ledger and goes **LIVE** in Redis `Available Stock` ONLY after a **Supervisor or Warehouse Manager** physically scans the Shelf Bin QR + 1 random unit from that shelf and approves it.
 - **BR-14 (Hierarchical Role Inheritance Inside Warehouse):** A `WAREHOUSE_MANAGER` has full authority inside their assigned warehouse to execute any `SUPERVISOR`, `RECEIVER`, or `PICKER` workflow directly when needed (e.g., short-staffed shifts or urgent orders).
+- **BR-15 (Indian GST Calculation & Tax Privacy Rule):** Tax type (`CGST + SGST` for same-state vs `IGST` for inter-state) is calculated per fulfillment dispatch using the **Fulfilling Warehouse's State** vs **Customer's Delivery State (`Place of Supply`)**. Tax invoices legally show `Business Name`, `Business GSTIN`, and `Place of Supply (State)`, while strictly hiding internal warehouse codes/names/bins.
 
 ---
 
@@ -189,44 +191,44 @@ These rules apply across the entire product without exception:
 #### `FR-CUST-08`: Shopping Cart Management
 - **Description:** Users can add products to their cart, adjust quantities (`+` / `-`), or remove items.
 - **Validations & Rules:**
+  - **Single-Business Cart Rule (`BR-04`):** Cart holds items from one Business at a time in Phase 1; attempting to add another Business's item offers `"Clear current cart & switch seller?"`.
   - Cannot exceed available stock (or per-order limit, e.g., 10 units per SKU).
   - If customer enters or **changes delivery pincode** at Cart/Checkout, system re-validates every cart item for the new pincode and highlights any item that became `"Not Deliverable / Out of Stock at New Pincode"` before letting `"Proceed to Pay"` enable.
-  - Displays Seller Name, itemized Price, Tax/GST breakdown, and Grand Total.
+  - Displays Seller Name, itemized Price, estimated GST (`CGST+SGST` / `IGST`), and Grand Total.
 
 #### `FR-CUST-09`: Checkout, Split-Shipment Notice & 10-Minute Soft-Hold Lock
 - **Description:** Customer selects Shipping Address, Billing Address (or `"Same as Shipping"`), sees only high-level delivery info (e.g., `"Ships in 1 package"` or `"Arrives in 2 separate shipments"` — **zero internal warehouse names**), and clicks **"Proceed to Pay"**.
 - **System Behavior:**
-  - Triggers atomic reservation across the highest-priority serviceable warehouse(s).
-  - If available: creates Order (`AWAITING_PAYMENT`), locks stock for **10 minutes**, and shows a visible countdown timer (`09:59`) on the payment screen.
+  - Triggers atomic reservation across the highest-priority serviceable warehouse(s); bin-level pick lines are dynamically allocated later when a Picker claims the shipment (`FR-WRK-03`).
+  - If available: creates Order (`AWAITING_PAYMENT`, `expires_at = now + 10 mins`), locks stock in `Reserved`, and shows a live countdown timer (`09:59`) on the payment screen.
   - If another customer locked the last unit 1 millisecond earlier: immediately blocks payment redirect and shows a modal: `"Item just went out of stock or was reserved by another shopper. Your cart has been updated."`
   - **Double-Click Protection:** Button disables immediately on click and uses a unique checkout `Idempotency-Key` so rapid double-clicks never create duplicate orders.
 
-#### `FR-CUST-10`: Payment Processing, Retry & Auto-Refund Safety
-- **Description:** Handles online payment completion and all failure/timeout scenarios.
+#### `FR-CUST-10`: Payment Processing, 1-Click Retry & Auto-Refund Safety
+- **Description:** Handles online payment completion and all failure/timeout scenarios cleanly without contradictions.
 - **Scenarios:**
-  1. **Paid Within 10 Minutes:** Payment webhook confirms success -> lock converts to permanent `SALE` ledger deduction -> Order status becomes `PAID` -> Order enters the assigned warehouse's Worker Queue -> Customer sees confirmation page.
-  2. **Payment Failed (Wrong OTP / Insufficient Funds):** Soft-hold is released immediately -> Order marked `CANCELLED` (or allows immediate 1-click retry if still within window & stock available).
-  3. **Payment Abandoned (User closes tab / Timer hits `00:00`):** Order auto-expires -> Soft-hold automatically releases stock back to `Available`.
-  4. **Late Payment After Timer Expiry:** Payment arrives after 10 mins when another buyer already purchased the item -> System does NOT confirm order -> Triggers **100% Automatic Refund** -> Order becomes `AUTO_REFUNDED_EXPIRED` -> Customer receives SMS/Email notification explaining full refund.
+  1. **Paid Within Window (`AWAITING_PAYMENT` active):** Payment webhook acquires DB row lock on Order, transitions Order & child `FulfillmentShipment`(s) to `PAID`, and shifts warehouse allocation from `soft_held` to `paid_unpicked` (so those units remain protected from other shoppers; exact bin reservation happens at `PICKING` claim time and immutable `SALE` ledger deduction with exact `bin_id` writes upon packing verification `FR-WRK-05`).
+  2. **Payment Failed (Wrong OTP / Bank Decline):** Order **stays `AWAITING_PAYMENT`** and **keeps its remaining 10-min Soft-Hold active**! Screen shows error reason + **"1-Click Retry Payment"** button (and optional `"Cancel Checkout"` button if user wants to quit and release stock immediately).
+  3. **Payment Abandoned / Timer Expired:** Once `expires_at` passes without payment, `BG-02` sweeper flips Order to `CANCELLED_EXPIRED` and safely releases `reserved -> available` in Redis.
+  4. **Late Webhook After Expiry Sweep:** If `Order.status` was ALREADY swept to `CANCELLED_EXPIRED`, webhook tries to re-acquire available stock; if sold out to another customer, triggers **100% Automatic Refund** -> Order becomes `AUTO_REFUNDED_EXPIRED` -> Customer receives notification.
 
 ---
 
 ### Feature Group D: Post-Order Tracking, Invoices & Returns
 
 #### `FR-CUST-11`: Order History, Live Status Timeline & Invoice Download
-- **Description:** Customer views all past and current orders, tracks progress, and downloads invoices.
+- **Description:** Customer views all past and current orders, tracks progress, and downloads GST tax invoices.
 - **Timeline Steps Displayed:** `Order Placed (Paid)` $\rightarrow$ `Being Picked` $\rightarrow$ `Packed` $\rightarrow$ `Shipped` $\rightarrow$ `Delivered`.
-- **Invoice Rules:** Once status is `PACKED` or later, `"Download PDF Invoice"` button becomes active. Invoice displays Customer Name, Billing/Shipping Address, optional `tax_id`/`company_name`, itemized quantities, locked prices, tax, and Invoice Number.
+- **Invoice Rules:** Once status is `PACKED` or later, `"Download PDF Invoice"` button becomes active. Invoice displays Customer Name, Billing/Shipping Address, optional `tax_id`/`company_name`, Seller Business Name & GSTIN, `Place of Supply` & `CGST+SGST` or `IGST` split, itemized locked prices, and Invoice Number (**zero internal warehouse IDs or bins shown**).
 
 #### `FR-CUST-12`: Self-Service Order Cancellation & Return Request
 - **Cancellation Rules:**
-  - Allowed only if order status is `AWAITING_PAYMENT`, `PAID`, or `PICKING`.
-  - Requires selecting a quick reason (e.g., `"Ordered by mistake"`).
-  - Instantly cancels order, creates compensating `RETURN` / `ADJUSTMENT` ledger credit to restore warehouse stock, and triggers refund if already paid.
-  - If order is already `PACKED` or `SHIPPED`, `"Cancel Order"` button is hidden and API rejects cancellation (`400 Bad Request`).
+  - **Full-Order Cancellation only** (Phase 1). Allowed ONLY while order status is `AWAITING_PAYMENT` or `PAID` (before a Picker claims it for `PICKING`).
+  - Once status reaches `PICKING`, `PACKED`, or `SHIPPED`, `"Cancel Order"` button is hidden and API rejects cancellation (`400 Bad Request: Order is already being picked/packed`).
+  - Requires selecting a quick reason. Immediately cancels order (`CANCELLED_BY_CUSTOMER`), releases `paid_unpicked` back to `Available Stock` (or cancels `AWAITING_PAYMENT` soft-hold) in DB & Redis, and initiates 100% refund.
 - **Return Request Rules:**
   - Allowed only after order status is `DELIVERED` and within return window (e.g., 7 days).
-  - Customer selects item(s), quantity ($\le$ purchased qty), and reason (`Damaged`, `Wrong Item`, `Not Needed`). Creates Return Request in `PENDING_REVIEW` for Manager approval.
+  - Supports **Item-Level Partial Returns**: Customer selects item(s), quantity ($\le$ purchased qty), and reason (`Damaged`, `Wrong Item`, `Not Needed`). Creates Return Request in `PENDING_REVIEW` for Manager/Supervisor approval.
 
 ---
 
@@ -271,7 +273,7 @@ These rules apply across the entire product without exception:
   - Add individual mapping: `(Warehouse, Pincode, Priority 1..N, Estimated Delivery Days)`.
   - **Bulk CSV Import:** Upload thousands of pincodes in one CSV file with row-by-row validation report.
   - Prevent duplicate `(Warehouse, Pincode)` pairs.
-  - Saving changes immediately updates the tenant-scoped live routing cache.
+  - Saving or deleting a mapping immediately updates the tenant-scoped live routing cache for **future checkouts only** (existing `PAID`/`PICKING`/`PACKED` orders continue undisturbed).
 
 #### `FR-MGR-04`: Bin Location Management (`BUSINESS_ADMIN` & `WAREHOUSE_MANAGER`)
 - **Description:** Define physical storage shelf locations inside a warehouse.
@@ -304,18 +306,20 @@ These rules apply across the entire product without exception:
 - **Description:** Final quality gate before newly placed inventory goes live for sale to customers. Also displays 3-strike locked put-away batches needing physical inspection.
 - **Pending Verification Queue View:** Shows Actual Shelf Bin (`Bin A2` — reflecting any manual override chosen by Receiver), Receiver Name, Product Photo/Name/SKU, Quantity Placed, Timestamp.
 - **Spot-Check Verification Workflow (Mandatory Double Scan):**
-  1. Supervisor (or Manager) walks to the exact shelf displayed on screen.
+  1. Supervisor (or Manager) walks to the exact shelf displayed on screen (note: multi-bin splits from Receiver generate **1 separate verification task per BinLocation**).
   2. Scans **1. Shelf Bin QR** sticker to confirm location.
-  3. Picks and scans **2. One Random Product Box** from that shelf and confirms physical count looks accurate.
-  4. **Verify & Go Live:** Batch moves `PENDING_VERIFICATION` $\rightarrow$ `VERIFIED_LIVE`. System appends immutable `StockMovement (+qty RECEIVE)` tied to `(Warehouse, Actual Bin)` and increments Redis `Available Stock` (both Warehouse & Business Global stock) so customers can immediately buy it.
-  5. **Reject / Discrepancy Found:** If item or count is wrong, Supervisor/Manager taps `"Reject & Flag"`, logs actual observation/damaged count, logs audit warning against the Receiver, and returns batch for correction without exposing wrong stock to customers.
+  3. Picks and scans **2. One Random Product Box** from that shelf and verifies physical count.
+  4. **Three Clear Outcomes:**
+     - **Verify Full Count & Go Live:** Batch moves `PENDING_VERIFICATION` $\rightarrow$ `VERIFIED_LIVE`. Appends immutable `StockMovement (+qty RECEIVE)` tied to `(Warehouse, Actual Bin)` and increments Redis `Available Stock`.
+     - **Verify Partial / Short Count (Count Mismatch — e.g., 48 found instead of 50):** If SKU & Bin are correct but count is lower, Supervisor logs `verified_qty = 48` + `shortage_qty = 2` with mandatory reason -> makes **48 valid units LIVE**, logs `2` as `PUTAWAY_SHORTAGE` audit discrepancy against Receiver & PO, and alerts Manager!
+     - **Reject & Return to Receiver:** If wrong SKU or wrong bin, Supervisor taps `"Reject & Flag"`, logs discrepancy against Receiver, and returns task to Receiver without exposing bad stock to customers.
 - **3-Strike Lock Resolution:** When a Receiver fails 3 consecutive scans during put-away (`FR-WRK-08`), Supervisor/Manager opens the locked incident, physically checks the boxes, and chooses either `"Reset & Unlock for Re-Scan"` or `"Reject Wrong Delivery"`.
 
 #### `FR-MGR-08`: Inter-Warehouse Stock Transfer
 - **Description:** Rebalance inventory by transferring units between two warehouses belonging to the **same Business** (`Source -> Destination`).
 - **Two-Step Safe Workflow:**
   1. **Initiate Transfer (Source Manager / Business Admin):** Select Source Warehouse, Source Bin, Destination Warehouse (same Business only!), SKU, Quantity (`> 0` and $\le$ Source `Available Stock`), Reference Note. System deducts stock from Source (`TRANSFER_OUT`) and places transfer in `IN_TRANSIT` status (stock is NOT available for sale while on the truck).
-  2. **Receive at Destination:** Arrival automatically creates an Expected Inbound Transfer at Destination Warehouse so Receiver puts it on a shelf and Supervisor/Manager verifies it (`TRANSFER_IN`) before going live at Destination.
+  2. **Receive at Destination (Handling Full or Transit Loss):** Arrival creates an Expected Inbound Transfer at Destination. If `10` shipped and `8` arrived intact, Destination verifies **8 good units (`TRANSFER_IN +8`)** while logging the missing `2` units under **`TRANSIT_SHRINKAGE (-2)`** linked to the `Transfer ID` (keeps Source bin accurate, Destination = `+8`, and company ledger mathematically balanced).
 - **Guard Rule:** Source warehouse cannot transfer units currently soft-held by customer checkouts, awaiting verification, or already allocated to `PAID` orders.
 
 #### `FR-MGR-09`: Stock Adjustment & Damage / Shrinkage Write-Off
@@ -328,7 +332,7 @@ These rules apply across the entire product without exception:
 #### `FR-MGR-10`: Double-Entry Stock Ledger & Audit Reports
 - **Description:** Complete, uneditable ledger history showing every unit entering or leaving any bin/warehouse inside the Business.
 - **Filters:** Date Range, Warehouse, Product SKU, Movement Type (`RECEIVE`, `SALE`, `RETURN`, `TRANSFER_OUT`, `TRANSFER_IN`, `SHRINKAGE`, `ADJUSTMENT`), Staff Member, Reference ID.
-- **Features:** Shows Current Physical Stock, Pending Verification Qty, Soft-Held Reserved Stock, and Available Stock per Warehouse; **Export CSV** button for finance/audit teams.
+- **Features:** Shows Current Physical Shelf Stock, Pending Verification Qty, Soft-Held Reserved Stock, Paid-Unpicked Stock, and Available Stock (`ATP`) per Warehouse; **Export CSV** button for finance/audit teams.
 
 ---
 
@@ -338,10 +342,11 @@ These rules apply across the entire product without exception:
 - **Description:** View all orders assigned to the warehouse/Business, resolve floor picking alerts, and cancel unshipped orders when operationally necessary.
 - **Capabilities:**
   - View order details, assigned picker, timestamps, and timeline.
+  - **Delivery Confirmation (`SHIPPED` $\rightarrow$ `DELIVERED`):** Because 3rd-party courier tracking APIs are out of scope, Manager/Supervisor can click **"Mark as Delivered"** (individually or via bulk Delivery CSV upload with `order_number, delivered_at`) to transition `SHIPPED` orders to `DELIVERED` and start the customer's Return eligibility window (`FR-CUST-12`).
   - **Manager / Business Admin Order Cancellation (`WAREHOUSE_MANAGER` & `BUSINESS_ADMIN`):**
-    - Allowed on any order in `AWAITING_PAYMENT`, `PAID`, `PICKING`, `EXCEPTION_HOLD`, or `PACKED` (strictly before `SHIPPED` carrier handover).
+    - Allowed on any unshipped order (`AWAITING_PAYMENT`, `PAID`, `PICKING`, `EXCEPTION_HOLD`, or `PACKED` before `SHIPPED`).
     - Requires a **Mandatory Cancellation Reason** (`Item Damaged / Stock Shortage`, `Warehouse Operational Issue`, `Suspected Fraud`, `Customer Request`) and a **Stock Action Choice**:
-      - `Restore Sellable Stock` $\rightarrow$ Reverses `SALE` via `RETURN` ledger entry + increments Redis `Available Stock` (and alerts picker/packer to unbox if `PACKED`).
+      - `Restore Sellable Stock` $\rightarrow$ If `PAID` (not yet picked), immediately releases `paid_unpicked` back to `Available Stock` cleanly; if `PICKING` or `PACKED`, releases any unpicked bin holds and creates a **Put-Back-to-Bin Task** (restoring `RETURN` ledger & `Available Stock` once shelved, while Picker's next scan halts with `409 ORDER_CANCELLED`).
       - `Write-Off Damaged Stock` $\rightarrow$ Logs `SHRINKAGE` ledger entry so broken stock does NOT go back up for sale!
     - Immediately sets Order status to `CANCELLED_BY_MANAGER`, initiates **100% Automatic Refund** (if paid), and sends cancellation + refund notification to the customer.
   - **Handle Worker Alert (`Missing / Damaged During Picking` — `SUPERVISOR` & `WAREHOUSE_MANAGER`):**
@@ -398,36 +403,31 @@ These rules apply across the entire product without exception:
 ### `FR-WRK-03`: Pending Order Queue & Claim Lock
 - **Description:** Tapping **PACK ORDERS** opens a clean card list of orders assigned to this warehouse ready to be packed.
 - **Card Content:** Giant Order ID (`#1045`), Item Count (`3 Items`), Time Waiting (`12 mins ago`), and one giant **"START PACKING"** button.
-- **Concurrency Rule (No Duplicate Packing):**
-  - When Worker A taps `"START PACKING"`, the order immediately transitions from `PAID` $\rightarrow$ `PICKING` and locks to `assigned_picker = Worker A`.
+- **Concurrency & Timeout Rules (No Duplicate Packing or Stuck Orders):**
+  - When Worker A taps `"START PACKING"`, the order atomically transitions `PAID` $\rightarrow$ `PICKING`, locks `assigned_picker = Worker A`, and allocates specific Bin pick lines (`FR-WRK-04`).
   - It disappears from the available queue so Worker B cannot walk to the shelf for the same order.
-  - If Worker A logs out or releases an incomplete order, it returns to `PAID` (or shows in `"My In-Progress Order"` when Worker A returns).
+  - **Picker App Crash / Shift Timeout Rule:** Worker can tap **"Pause / Release Order"** (if 0 items picked, reverts to `PAID`; if partial items picked, prompts Put-Back first). If a Picker closes the app/phone dies with **0 scans for 30 minutes**, `BG-05` auto-releases the order back to `PAID`. If partial items were scanned and stalled for 30 minutes, order flags `STALE_PICKING_ALERT` for Supervisor/Manager reassignment!
 
-### `FR-WRK-04`: Visual Bin-to-Bin Guided Pick Screen
-- **Description:** Displays one clear visual instruction card per item in the order, sorted by Aisle/Rack/Bin order to minimize walking distance.
+### `FR-WRK-04`: Deterministic Bin-to-Bin Guided Pick Screen
+- **Description:** Displays clear visual pick instructions sorted by `Aisle -> Rack -> Bin`.
+- **Bin Allocation Policy (How System Picks Bins When Stock Spans Multiple Bins):**
+  - When an order locks for picking, the backend allocates stock across bins inside that warehouse using **Single-Bin Best-Fit First** (if 1 bin holds enough units for the line item, pick all from that bin to minimize walking), falling back to **Split-Bin FIFO (`Aisle -> Rack -> Bin` order)** if split across bins (e.g., `Pick 2 from A1-R01-B01`, then `Pick 2 from B2-R03-B02`).
+  - Bin pick reservations ensure two simultaneous pickers don't get directed to the same last unit in the same bin.
 - **Displayed Elements:**
   - Clear Product Photo/Thumbnail + Short Product Name.
   - **HUGE Bin Location Banner:** e.g., `AISLE A  |  RACK 02  |  BIN 05`.
-  - **HUGE Progress Counter:** e.g., `0 / 2 SCANNED` (updates live as units are scanned).
-  - Large always-focused Barcode Input Field (auto-focuses even if user taps anywhere on screen).
-  - Secondary **"Camera Scan"** / **"Type Code"** toggle in case hardware scanner battery dies.
+  - **HUGE Progress Counter:** e.g., `0 / 2 SCANNED` (updates live per bin line).
+  - Large always-focused Barcode Input Field + secondary `"Camera Scan"` / `"Type Code"` fallback.
 
-### `FR-WRK-05`: Barcode Scan-to-Verify, Debounce & Color/Audio Feedback
+### `FR-WRK-05`: Barcode Scan-to-Verify, Mid-Pick Cancel Guard & Color/Audio Feedback
 - **Description:** Worker picks up the item from the shelf and pulls the barcode scanner trigger (which types the barcode and sends `Enter`).
 - **System Rules & Feedback:**
-  1. **500ms Bounce Protection:** If a faulty scanner trigger fires twice within 500ms, the second duplicate scan is ignored safely.
-  2. **Match (`Scanned Barcode == Expected Order Item Barcode`):**
-     - Screen flashes **FULL BRIGHT GREEN** for 1.5 seconds + plays clear **SUCCESS BEEP**.
-     - Counter increments (`1 / 2 SCANNED` $\rightarrow$ `2 / 2 SCANNED`).
-     - If item count reaches required quantity, automatically advances to next item in the order.
-  3. **Mismatch (`Scanned Barcode != Expected Item`):**
-     - Screen turns **FULL BRIGHT RED** + plays loud **ERROR BUZZER** + displays giant Red Triangle (`WRONG ITEM! PUT BACK!`).
-     - Does NOT increment count and blocks packing progression.
-  4. **Over-Scan Prevention:** If order needs 2 units and both are already scanned, scanning a 3rd unit triggers Red Warning (`ALREADY COMPLETE!`).
-  5. **Order Completion (`All Items 100% Scanned`):**
-     - Order status transitions `PICKING` $\rightarrow$ `PACKED`.
-     - Displays giant Green Screen: **"ORDER #1045 PACKED! PUT IN DISPATCH AREA"** with a button to print shipping label and `"NEXT ORDER"`.
-     - Triggers background task to generate PDF invoice and email customer.
+  1. **500ms Bounce Protection:** Duplicate scan within 500ms is safely ignored.
+  2. **Mid-Pick Manager Cancellation Guard (`409 ORDER_CANCELLED`):** If the Manager force-cancelled this order while the Picker was walking the floor, the next scan (or 5-second background poll) flashes **BRIGHT YELLOW/RED + BUZZER (`"🛑 STOP! ORDER CANCELLED — PUT ITEMS BACK IN BIN"`)** and opens the guided **Put-Back-to-Bin** prompt for any items already scanned!
+  3. **Match (`Scanned Barcode == Expected Order Item Barcode`):** Flashes **FULL BRIGHT GREEN + SUCCESS BEEP** for 1.5s, increments counter (`1 / 2` $\rightarrow$ `2 / 2`), and advances to next bin/item automatically.
+  4. **Mismatch (`Scanned Barcode != Expected Item`):** Turns **FULL BRIGHT RED + ERROR BUZZER** (`WRONG ITEM! PUT BACK!`), refuses increment.
+  5. **Over-Scan Prevention:** Scanning past required count triggers Red Warning (`ALREADY COMPLETE!`).
+  6. **Order Completion (`All Items 100% Scanned`):** Deducts physical bin stock, moves `paid_unpicked -> 0`, writes immutable `StockMovement (-Qty SALE)` with exact `bin_id`, transitions `FulfillmentShipment` `PICKING` $\rightarrow$ `PACKED`, displays `"ORDER #1045 PACKED! PUT IN DISPATCH AREA"` with `"Print Shipping Label"` & `"NEXT ORDER"`, and triggers async PDF invoice (`BG-01`).
 
 ### `FR-WRK-06`: One-Tap "Problem / Broken / Empty Bin" Escalation
 - **Description:** On the pick screen, a clearly separated yellow button (`⚠️ PROBLEM WITH ITEM`) allows a worker to stop safely if physical reality doesn't match the screen.
@@ -445,8 +445,10 @@ These rules apply across the entire product without exception:
        - *Match:* Screen flashes **GREEN** (`"MATCHED! VERIFIED"`).
        - *Mismatch:* Screen turns **RED + BUZZER** (`"WRONG BOX! Barcode does not match selected product!"`) and blocks entry.
      - **If Product Has NO Factory Barcode:** Receiver taps **"PRINT 50 QR LABELS"** (using the internal Barcode/QR pre-generated in the Manager's catalog), pastes 1 sticker on each unit box right at the gate, and scans 1 sticker to confirm print readability.
-  3. **Step 3 — Confirm Gate Count & Segregate Bin:** Enter actual good quantity received (and any damaged-at-gate count). System immediately displays the **Target Put-Away Bin** (e.g., `📍 SEGREGATE FOR: AISLE A | RACK 02 | BIN 05`) so Receiver stacks those boxes separately for shelf placement.
-- **Rule:** Confirmed gate boxes enter `Pending Put-Away` status (NOT sellable to customers yet).
+  3. **Step 3 — Confirm Gate Count (Partial / Over-Receipt Rules) & Segregate Bin:**
+     - **Exact / Partial Delivery (e.g., `60` out of `100` arrived):** Allowed cleanly! PO transitions to `PARTIALLY_RECEIVED` (`remaining = 40` stays open for the next truck; Manager can `"Short Close PO"` if supplier cancels remaining units).
+     - **Over-Delivery (e.g., `105` against `100`):** Default **BLOCKED** for Receiver (`"Exceeds scheduled PO by 5"`). Receiver receives `100` and taps `"Report Excess (+5)"`; Manager must approve Over-Receipt / amend PO before excess units can proceed.
+     - Displays **Target Put-Away Bin** (`📍 SEGREGATE FOR: AISLE A | RACK 02 | BIN 05`) for `Pending Put-Away` (NOT sellable yet).
 
 ### `FR-WRK-08`: Shelf Put-Away With 3-Strike Anti-Error Lock (`RECEIVER` / `WAREHOUSE_MANAGER`)
 - **Description:** Receiver moves segregated boxes from Gate to the shelf and proves both Shelf and Product match before placing them.
@@ -455,14 +457,15 @@ These rules apply across the entire product without exception:
   2. **Dual Verification Scan (Mandatory Order):**
      - **Scan 1:** Receiver scans the **Shelf / Bin QR Sticker** (locks target bin).
      - **Scan 2:** Receiver picks **1 box from the segregated batch** and scans its **Product Barcode/QR**.
-  3. **3-Strike Anti-Error Rules:**
-     - **If Scan Matches Batch Product:** Screen turns **BRIGHT GREEN + BEEP** (`"OK! FILL SHELF"`). Quantity entry unlocks (`+` / `-` buttons, supports splitting across multiple bins). Tapping **"DONE — SUBMIT FOR VERIFICATION"** moves batch to `PENDING_VERIFICATION` for Supervisor/Manager (`FR-MGR-07`).
-     - **If Scan Does NOT Match Batch Product:** Placement stays **BLOCKED** (cannot fill or submit!). Screen turns **BRIGHT RED + BUZZER** (`"WRONG PRODUCT! ATTEMPT 1 OF 3 — SCAN CORRECT ITEM"`).
-     - **3rd Consecutive Wrong Scan:** On the 3rd wrong attempt (`3 / 3`), batch immediately becomes **LOCKED (`STRIKE_LOCKED`)**, puts up a Red Lock Screen (`"LOCKED! CALL SUPERVISOR / MANAGER"`), and sends an instant High-Priority Notice to Supervisor & Manager (`FR-MGR-07`). Worker CANNOT proceed until Supervisor/Manager physically inspects and unlocks it.
+  3. **3-Strike Anti-Error & Multi-Bin Split Rules:**
+     - **If Scan Matches Batch Product:** Screen turns **BRIGHT GREEN + BEEP** (`"OK! FILL SHELF"`). Quantity entry unlocks (`+` / `-` buttons). If splitting across multiple bins (e.g., `30` in `Bin A1`, remaining `20` in `Bin A2`), **each Bin creates an independent Verification Task** (`FR-MGR-07`) so Supervisor/Manager verifies every shelf physically!
+     - **If Scan Does NOT Match Batch Product:** Placement stays **BLOCKED**. Screen turns **BRIGHT RED + BUZZER** (`"WRONG PRODUCT! ATTEMPT 1 OF 3 — SCAN CORRECT ITEM"`).
+     - **3rd Consecutive Wrong Scan:** Batch immediately becomes **`STRIKE_LOCKED`**, triggers Red Lock Screen (`"LOCKED! CALL SUPERVISOR / MANAGER"`), and sends instant High-Priority Alert (`FR-MGR-07`). Only Supervisor/Manager can unlock it.
 
-### `FR-WRK-09`: Quick Stock Lookup & Dispatch Handover
-- **Find / Check Item:** Scan any product barcode -> displays Product Photo, Current Warehouse Stock (Live + Pending Verification), and exact **Bin Location(s)** where it belongs.
-- **Dispatch Handover (`SHIPPED` — `PICKER` / `WAREHOUSE_MANAGER`):** Optional simple screen where dock worker scans shipping barcode on sealed `PACKED` boxes while loading the courier truck -> transitions status `PACKED` $\rightarrow$ `SHIPPED` and sends customer shipping notification.
+### `FR-WRK-09`: Quick Stock Lookup, Dispatch Handover & Delivery Mark
+- **Find / Check Item:** Scan any product barcode -> displays Product Photo, Current Warehouse Stock (Live + Pending Verification), and exact **Bin Location(s)**.
+- **Dispatch Handover (`PACKED` $\rightarrow$ `SHIPPED`):** Dock worker scans shipping label on sealed `PACKED` box while loading courier truck -> transitions to `SHIPPED`.
+- **Delivery Confirmation (`SHIPPED` $\rightarrow$ `DELIVERED`):** Dock/Manager marks courier-delivered packages as `DELIVERED` (individual scan/tap or Manager portal bulk update) -> unlocks customer Return window (`FR-CUST-12`).
 
 ---
 
@@ -471,17 +474,20 @@ These rules apply across the entire product without exception:
 These tasks run asynchronously in the background (via task queue workers) so user-facing screens respond instantly without freezing:
 
 - **`BG-01`: PDF Tax Invoice Generation & Email/Notification Dispatch**
-  - **Trigger:** Immediately when an order transitions to `PACKED`.
-  - **Action:** Compiles customer profile (including optional `tax_id`/`company_name`), shipping/billing address, locked item prices, and Seller Business details (strictly hiding internal warehouse IDs/bins) into a downloadable PDF invoice, saves it, and emails it to the customer. Retries up to 3 times on mail-server failure.
+  - **Trigger:** Immediately when a `FulfillmentShipment` transitions to `PACKED`.
+  - **Action:** Compiles customer profile (including optional `tax_id`/`company_name`), shipping/billing address, locked item prices, `CGST+SGST` / `IGST` breakdown for that shipment's Dispatch State, and Seller Business details (strictly hiding internal warehouse IDs/bins) into a downloadable per-shipment PDF invoice, saves it, and emails it to the customer. Retries up to 3 times on mail-server failure.
 - **`BG-02`: Expired Checkout Soft-Hold Cleanup**
-  - **Trigger:** Every 60 seconds (or Redis expiration event).
-  - **Action:** Finds any `AWAITING_PAYMENT` orders whose 10-minute reservation window expired without payment confirmation, safely releases reserved stock back to `Available`, and marks those orders `CANCELLED` (Expired).
+  - **Trigger:** Every 60 seconds via Celery Beat.
+  - **Action:** Locks overdue `AWAITING_PAYMENT` orders (`expires_at < NOW()`) using `SELECT FOR UPDATE SKIP LOCKED`, flips them to `CANCELLED_EXPIRED`, and atomically releases their Redis `reserved -> available` counts. *(Guarantees zero double-release or 50s webhook race!)*.
 - **`BG-03`: Periodic Inventory Cache Reconciliation**
   - **Trigger:** Every 1 hour (and manually via Admin dashboard).
-  - **Action:** Compares Redis in-memory warehouse stock counts against the authoritative PostgreSQL `SUM(StockMovement)` ledger balance (adjusted for active `Soft-Holds`). If any drift exists, auto-corrects Redis and logs an audit alert for Admin.
+  - **Action:** Compares Redis in-memory warehouse stock counts against the authoritative materialized **`WarehouseStock`** row (`available_qty`, `soft_held_qty`, `paid_unpicked_qty`) via version-checked sync so reconciliation finishes in seconds without scanning millions of `StockMovement` rows. A nightly job on the Read Replica cross-checks `WarehouseStock` & `BinInventory` against `SUM(StockMovement)` for mathematical integrity.
 - **`BG-04`: Order Status Customer Alerts**
   - **Trigger:** Status changes to `PAID`, `PACKED`, `SHIPPED`, `DELIVERED`, `CANCELLED_BY_CUSTOMER`, `CANCELLED_BY_MANAGER`, or `AUTO_REFUNDED_EXPIRED`.
   - **Action:** Sends confirmation/cancellation/refund email or notification asynchronously.
+- **`BG-05`: Stale Picking Auto-Release Sweeper**
+  - **Trigger:** Every 5 minutes via Celery Beat.
+  - **Action:** Releases `PICKING` orders with 0 scan activity for 30+ minutes back to `PAID`; raises `STALE_PICKING_ALERT` for orders with partial scans inactive > 30 mins.
 
 ---
 
@@ -516,7 +522,18 @@ These tasks run asynchronously in the background (via task queue workers) so use
 
 ---
 
-## 10. Acceptance Checklist & Stakeholder Sign-Off
+## 10. Delivery Phasing Roadmap (Phase 1 MVP vs Phase 2 Full Enterprise)
+
+To ship cleanly without over-engineering Day 1, database schemas include Tenant & State Machine support from Day 1, while UI & background capabilities roll out in **2 clean phases**:
+
+| Phase | Included Modules & Features | Goal |
+|---|---|---|
+| **Phase 1: Core Production MVP** | - Multi-Tenant `Business` Model + Roles (`BUSINESS_ADMIN`, `WAREHOUSE_MANAGER`, `SUPERVISOR`, `WORKER [RECEIVER/PICKER/BOTH]`, `CUSTOMER`)<br>- Warehouses, Bins, Pincode Priority Mapping, Products (Factory Barcode or Auto-QR)<br>- Scheduled POs, Gate Check-In, Put-Away, Supervisor Spot Verification (`Verify & Go Live`), Double-Entry Ledger<br>- Global Catalog Visibility + Pincode Buyability + Single-Business Cart + Hidden Proximity Routing (`Order` -> `Shipment`) + 10-Min Soft-Hold + Retry + Auto-Refund<br>- Basic Bin-to-Bin Pick & Pack Scanner + Mark Delivered + Customer/Manager Cancel + Async PDF GST Invoice | **Complete end-to-end live loop (Inbound $\rightarrow$ Storefront $\rightarrow$ Safe Checkout $\rightarrow$ Pick/Pack $\rightarrow$ Delivered) with zero overselling.** |
+| **Phase 2: Advanced WMS & Full SaaS Scale** | - 3-Strike Anti-Error Put-Away Lock & Supervisor Unlock UI<br>- Inter-Warehouse Transfers (`IN_TRANSIT` + `TRANSIT_SHRINKAGE`)<br>- Customer Item-Level Returns & Condition Inspection (`FR-CUST-12` / `FR-MGR-12`)<br>- Multi-Seller Split Marketplace Cart + Bulk Pincode CSV Import + Hourly Auto-Reconciliation Dashboard + Read Replica Routing | **Full enterprise logistics resilience, partial returns, transfers, and analytical scale.** |
+
+---
+
+## 11. Acceptance Checklist & Stakeholder Sign-Off
 
 Before marking the project complete, QA must verify and pass every item below:
 

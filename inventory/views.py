@@ -1,437 +1,386 @@
 """
-inventory/views.py — Function-Based Views (FBV)
+inventory/views.py
 
-This app manages:
-- Warehouses (physical buildings)
-- Bin Locations (specific shelf positions: Aisle A, Rack 3, Bin 7)
-- Products (items with SKU, name, price)
-- Stock Movements (the ledger — every stock increase/decrease is recorded)
-
-KEY CONCEPT — THE DOUBLE-ENTRY LEDGER:
-  We do NOT store "current stock" as a number on the Product.
-  Instead, we record EVERY movement:
-    +100 (received from supplier)
-     -3  (sold to customer)
-     -1  (damaged/lost)
-     +5  (customer returned)
-  Current stock = SUM of all movements = 101
-
-  This gives us a complete audit trail and prevents data corruption.
+Function-Based Views (@api_view) for Warehouses, Pincode Mapping, Bins, Catalog,
+Scheduled POs, Gate Check-In, 3-Strike Put-Away, Spot Verification, Adjustments, and Ledger.
 """
 
+import csv
+from django.db import IntegrityError, transaction
+from django.http import HttpResponse
+from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.response import Response
-from rest_framework import status, permissions
-from rest_framework.pagination import PageNumberPagination
-from django.db.models import Sum
-from django.shortcuts import get_object_or_404
 
-from .models import Warehouse, BinLocation, Product, StockMovement
-from .serializers import (
-    WarehouseSerializer,
-    BinLocationSerializer,
-    ProductSerializer,
-    StockMovementSerializer,
-    ReceiveStockSerializer,
+from users.permissions import (
+    HasReceiverDuty,
+    IsActiveAndNotRevoked,
+    IsBusinessAdmin,
+    IsFloorStaff,
+    IsSupervisorOrManager,
+    IsWarehouseManager,
 )
+from .models import (
+    BinInventory,
+    BinLocation,
+    InboundPO,
+    InboundPOItem,
+    Product,
+    PutAwayTask,
+    StockMovement,
+    Warehouse,
+    WarehousePincode,
+    WarehouseStock,
+)
+from .serializers import (
+    BinLocationSerializer,
+    GateCheckinInputSerializer,
+    InboundPOSerializer,
+    ProductSerializer,
+    PutAwayScanInputSerializer,
+    PutAwayTaskSerializer,
+    SchedulePOInputSerializer,
+    StockAdjustmentInputSerializer,
+    StockMovementSerializer,
+    StrikeUnlockInputSerializer,
+    VerifySpotCheckInputSerializer,
+    WarehousePincodeSerializer,
+    WarehouseSerializer,
+    WarehouseStockSerializer,
+)
+from . import services
 
-# We import permission classes from the users app.
-# These check what ROLE the user has (ADMIN, WAREHOUSE_MANAGER, PICKER, CUSTOMER).
-from users.permissions import IsPickerOrAbove
 
-
-# =============================================================================
-# HELPER: Check if user is Admin or Warehouse Manager
-# =============================================================================
-def is_admin_or_manager(user):
-    """
-    Simple helper function that returns True if the user is an Admin or Manager.
-    We use this to protect write operations (create, update, delete).
-    
-    WHY A HELPER FUNCTION?
-    Instead of repeating the same if-statement in every view,
-    we write it once here and call it everywhere.
-    """
-    return user.role in ['ADMIN', 'WAREHOUSE_MANAGER']
-
-
-# =============================================================================
-# 1. WAREHOUSES — List all / Create new
-# =============================================================================
-@api_view(['GET', 'POST'])
-@permission_classes([permissions.IsAuthenticated])
+@api_view(["GET", "POST"])
+@permission_classes([IsActiveAndNotRevoked, IsWarehouseManager])
 def warehouse_list_create(request):
-    """
-    GET  /api/inventory/warehouses/ — List all warehouses
-    POST /api/inventory/warehouses/ — Create a new warehouse (Admin/Manager only)
-    
-    WHY SEPARATE GET AND POST?
-    - Anyone who is logged in can VIEW warehouses (GET).
-    - Only Admin/Manager can CREATE warehouses (POST).
-    """
-    if request.method == 'GET':
-        # --- LIST ALL WAREHOUSES ---
-        # .all() returns every warehouse from the database.
-        warehouses = Warehouse.objects.all()
-        
-        # many=True tells the serializer: "I'm giving you a LIST, not a single object"
-        serializer = WarehouseSerializer(warehouses, many=True)
-        
-        # serializer.data converts the Python objects to JSON-compatible dictionaries
-        return Response(serializer.data)
-    
-    elif request.method == 'POST':
-        # --- CREATE A NEW WAREHOUSE ---
-        # First, check if the user has permission to create
-        if not is_admin_or_manager(request.user):
-            return Response(
-                {"error": "Only Admin or Warehouse Manager can create warehouses."},
-                status=status.HTTP_403_FORBIDDEN
-            )
-        
-        # Pass the incoming JSON data to the serializer for validation
-        serializer = WarehouseSerializer(data=request.data)
-        
-        # is_valid() checks all field rules (required fields, max_length, etc.)
-        if serializer.is_valid(raise_exception=True):
-            # .save() creates a new Warehouse object in the database
-            serializer.save()
-            return Response(serializer.data, status=status.HTTP_201_CREATED)
+    """GET (Manager/Admin) or POST (Business Admin only) warehouses inside Business."""
+    if request.method == "GET":
+        whs = Warehouse.objects.for_tenant(request.user.business_id).order_by("name")
+        return Response(WarehouseSerializer(whs, many=True).data)
 
+    if request.user.role != "BUSINESS_ADMIN":
+        return Response({"detail": "Only Business Admin can create warehouses."}, status=status.HTTP_403_FORBIDDEN)
 
-# =============================================================================
-# 2. WAREHOUSE DETAIL — View / Update / Delete a single warehouse
-# =============================================================================
-@api_view(['GET', 'PUT', 'DELETE'])
-@permission_classes([permissions.IsAuthenticated])
-def warehouse_detail(request, pk):
-    """
-    GET    /api/inventory/warehouses/<pk>/ — View one warehouse
-    PUT    /api/inventory/warehouses/<pk>/ — Update a warehouse
-    DELETE /api/inventory/warehouses/<pk>/ — Delete a warehouse
-    
-    'pk' stands for Primary Key — it's the warehouse's ID number.
-    For example: /api/inventory/warehouses/3/ means "warehouse with id=3"
-    """
-    # get_object_or_404 does two things:
-    # 1. Try to find the Warehouse with this pk
-    # 2. If not found, automatically return a 404 Not Found response
-    warehouse = get_object_or_404(Warehouse, pk=pk)
-    
-    if request.method == 'GET':
-        serializer = WarehouseSerializer(warehouse)
-        return Response(serializer.data)
-    
-    elif request.method == 'PUT':
-        if not is_admin_or_manager(request.user):
-            return Response(
-                {"error": "Only Admin or Warehouse Manager can update warehouses."},
-                status=status.HTTP_403_FORBIDDEN
-            )
-        # partial=True means "only update the fields that were sent"
-        # Without partial=True, ALL fields would be required in the request body
-        serializer = WarehouseSerializer(warehouse, data=request.data, partial=True)
-        if serializer.is_valid(raise_exception=True):
-            serializer.save()
-            return Response(serializer.data)
-    
-    elif request.method == 'DELETE':
-        if not is_admin_or_manager(request.user):
-            return Response(
-                {"error": "Only Admin or Warehouse Manager can delete warehouses."},
-                status=status.HTTP_403_FORBIDDEN
-            )
-        warehouse.delete()
-        return Response(
-            {"message": "Warehouse deleted successfully."},
-            status=status.HTTP_204_NO_CONTENT
-        )
-
-
-# =============================================================================
-# 3. BIN LOCATIONS — List all / Create new
-# =============================================================================
-@api_view(['GET', 'POST'])
-@permission_classes([permissions.IsAuthenticated])
-def bin_location_list_create(request):
-    """
-    GET  /api/inventory/bin-locations/ — List all bin locations
-    POST /api/inventory/bin-locations/ — Create a new bin location
-    
-    WHAT IS A BIN LOCATION?
-    In a warehouse, products are stored on shelves organized by:
-    - Aisle (like a corridor, e.g., "A")
-    - Rack (a shelving unit in that aisle, e.g., "3")
-    - Bin (a specific slot on the rack, e.g., "7")
-    So "Aisle A - Rack 3 - Bin 7" is an exact location.
-    """
-    if request.method == 'GET':
-        bin_locations = BinLocation.objects.all()
-        serializer = BinLocationSerializer(bin_locations, many=True)
-        return Response(serializer.data)
-    
-    elif request.method == 'POST':
-        if not is_admin_or_manager(request.user):
-            return Response(
-                {"error": "Only Admin or Warehouse Manager can create bin locations."},
-                status=status.HTTP_403_FORBIDDEN
-            )
-        
-        serializer = BinLocationSerializer(data=request.data)
-        if serializer.is_valid(raise_exception=True):
-            serializer.save()
-            return Response(serializer.data, status=status.HTTP_201_CREATED)
-
-
-# =============================================================================
-# 4. BIN LOCATION DETAIL — View / Update / Delete
-# =============================================================================
-@api_view(['GET', 'PUT', 'DELETE'])
-@permission_classes([permissions.IsAuthenticated])
-def bin_location_detail(request, pk):
-    """
-    GET/PUT/DELETE /api/inventory/bin-locations/<pk>/
-    """
-    bin_location = get_object_or_404(BinLocation, pk=pk)
-    
-    if request.method == 'GET':
-        serializer = BinLocationSerializer(bin_location)
-        return Response(serializer.data)
-    
-    elif request.method == 'PUT':
-        if not is_admin_or_manager(request.user):
-            return Response(
-                {"error": "Only Admin or Warehouse Manager can update bin locations."},
-                status=status.HTTP_403_FORBIDDEN
-            )
-        serializer = BinLocationSerializer(bin_location, data=request.data, partial=True)
-        if serializer.is_valid(raise_exception=True):
-            serializer.save()
-            return Response(serializer.data)
-    
-    elif request.method == 'DELETE':
-        if not is_admin_or_manager(request.user):
-            return Response(
-                {"error": "Only Admin or Warehouse Manager can delete bin locations."},
-                status=status.HTTP_403_FORBIDDEN
-            )
-        bin_location.delete()
-        return Response(
-            {"message": "Bin location deleted."},
-            status=status.HTTP_204_NO_CONTENT
-        )
-
-
-# =============================================================================
-# 5. PRODUCTS — List all / Create new
-# =============================================================================
-@api_view(['GET', 'POST'])
-@permission_classes([permissions.IsAuthenticated])
-def product_list_create(request):
-    """
-    GET  /api/inventory/products/ — List all products
-    POST /api/inventory/products/ — Create a new product (Admin/Manager only)
-    """
-    if request.method == 'GET':
-        products = Product.objects.all()
-        serializer = ProductSerializer(products, many=True)
-        return Response(serializer.data)
-    
-    elif request.method == 'POST':
-        if not is_admin_or_manager(request.user):
-            return Response(
-                {"error": "Only Admin or Warehouse Manager can create products."},
-                status=status.HTTP_403_FORBIDDEN
-            )
-        serializer = ProductSerializer(data=request.data)
-        if serializer.is_valid(raise_exception=True):
-            serializer.save()
-            return Response(serializer.data, status=status.HTTP_201_CREATED)
-
-
-# =============================================================================
-# 6. PRODUCT DETAIL — View / Update / Delete
-# =============================================================================
-@api_view(['GET', 'PUT', 'DELETE'])
-@permission_classes([permissions.IsAuthenticated])
-def product_detail(request, pk):
-    """
-    GET/PUT/DELETE /api/inventory/products/<pk>/
-    """
-    product = get_object_or_404(Product, pk=pk)
-    
-    if request.method == 'GET':
-        serializer = ProductSerializer(product)
-        return Response(serializer.data)
-    
-    elif request.method == 'PUT':
-        if not is_admin_or_manager(request.user):
-            return Response(
-                {"error": "Only Admin or Warehouse Manager can update products."},
-                status=status.HTTP_403_FORBIDDEN
-            )
-        serializer = ProductSerializer(product, data=request.data, partial=True)
-        if serializer.is_valid(raise_exception=True):
-            serializer.save()
-            return Response(serializer.data)
-    
-    elif request.method == 'DELETE':
-        if not is_admin_or_manager(request.user):
-            return Response(
-                {"error": "Only Admin or Warehouse Manager can delete products."},
-                status=status.HTTP_403_FORBIDDEN
-            )
-        product.delete()
-        return Response(
-            {"message": "Product deleted."},
-            status=status.HTTP_204_NO_CONTENT
-        )
-
-
-# =============================================================================
-# 7. RECEIVE STOCK — Record incoming inventory
-# =============================================================================
-@api_view(['POST'])
-@permission_classes([permissions.IsAuthenticated, IsPickerOrAbove])
-def receive_stock(request):
-    """
-    POST /api/inventory/receive-stock/
-    
-    Accepts: { sku: "PHONE001", location_id: 5, quantity: 100 }
-    
-    WHAT HAPPENS:
-    1. A warehouse worker scans a product barcode.
-    2. The frontend sends the SKU, location, and quantity.
-    3. We validate everything (SKU exists? Location exists? Quantity > 0?).
-    4. We create a POSITIVE StockMovement entry in the ledger.
-    
-    ONLY Pickers, Warehouse Managers, and Admins can do this.
-    Customers cannot receive stock!
-    """
-    # Step 1: Validate the incoming data
-    serializer = ReceiveStockSerializer(data=request.data)
+    serializer = WarehouseSerializer(data=request.data)
     serializer.is_valid(raise_exception=True)
-    
-    # Step 2: Get the validated data
-    data = serializer.validated_data
-    
-    # Step 3: Fetch the Product and BinLocation from the database
-    # We already validated they exist in the serializer, so .get() is safe here.
-    product = Product.objects.get(sku=data['sku'])
-    location = BinLocation.objects.get(id=data['location_id'])
-    
-    # Step 4: Create a POSITIVE stock movement (stock goes UP)
-    # This is the ledger entry — it records WHO received WHAT, WHERE, and WHEN.
-    StockMovement.objects.create(
-        product=product,
-        location=location,
-        quantity=data['quantity'],      # POSITIVE number = stock coming IN
-        movement_type='RECEIVE',        # Type = receiving from supplier
-        performed_by=request.user       # WHO did this action
-    )
-    
-    # Step 5: Return success
-    return Response(
-        {"message": f"Successfully received {data['quantity']} units of {product.name}."},
-        status=status.HTTP_201_CREATED
-    )
+    try:
+        wh = serializer.save(business_id=request.user.business_id)
+    except IntegrityError:
+        return Response({"detail": "Warehouse code already exists in your Business."}, status=status.HTTP_409_CONFLICT)
+    return Response(WarehouseSerializer(wh).data, status=status.HTTP_201_CREATED)
 
 
-# =============================================================================
-# 8. STOCK LEVEL — Check current stock for a product (⭐ CRUCIAL)
-# =============================================================================
-@api_view(['GET'])
-@permission_classes([permissions.IsAuthenticated])
-def stock_level(request):
+@api_view(["GET", "PATCH"])
+@permission_classes([IsActiveAndNotRevoked, IsBusinessAdmin])
+def warehouse_detail(request, pk):
+    wh = Warehouse.objects.for_tenant(request.user.business_id).filter(pk=pk).first()
+    if not wh:
+        return Response({"detail": "Warehouse not found."}, status=status.HTTP_404_NOT_FOUND)
+    if request.method == "GET":
+        return Response(WarehouseSerializer(wh).data)
+    updated = services.update_warehouse_status_safe(request.user, pk, request.data)
+    return Response(WarehouseSerializer(updated).data)
+
+
+@api_view(["GET", "POST", "DELETE"])
+@permission_classes([IsActiveAndNotRevoked, IsBusinessAdmin])
+def pincode_map_list_create(request, pk=None):
+    """Manage serviceable pincode priorities and sync Redis routing on commit."""
+    if request.method == "GET":
+        maps = WarehousePincode.objects.for_tenant(request.user.business_id).select_related("warehouse").order_by("pincode", "priority")
+        return Response(WarehousePincodeSerializer(maps, many=True).data)
+
+    if request.method == "DELETE" and pk is not None:
+        mapping = WarehousePincode.objects.for_tenant(request.user.business_id).filter(pk=pk).first()
+        if not mapping:
+            return Response({"detail": "Mapping not found."}, status=status.HTTP_404_NOT_FOUND)
+        pin = mapping.pincode
+        biz_id = request.user.business_id
+        with transaction.atomic():
+            mapping.delete()
+            transaction.on_commit(lambda: services.sync_pincode_cache(biz_id, pin))
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+    serializer = WarehousePincodeSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    wh = Warehouse.objects.for_tenant(request.user.business_id).filter(id=serializer.validated_data["warehouse"].id).first()
+    if not wh:
+        return Response({"detail": "Warehouse not found in your Business."}, status=status.HTTP_404_NOT_FOUND)
+    try:
+        with transaction.atomic():
+            mapping = serializer.save(business_id=request.user.business_id)
+            transaction.on_commit(lambda: services.sync_pincode_cache(request.user.business_id, mapping.pincode))
+    except IntegrityError:
+        return Response({"detail": "This warehouse already maps to this pincode."}, status=status.HTTP_409_CONFLICT)
+    return Response(WarehousePincodeSerializer(mapping).data, status=status.HTTP_201_CREATED)
+
+
+@api_view(["GET", "POST"])
+@permission_classes([IsActiveAndNotRevoked, IsFloorStaff])
+def bin_list_create(request):
+    """List warehouse bins (for floor/managers) or create new bin (Managers/Admins)."""
+    scope = services.get_scoped_warehouse_filter(request.user)
+    if request.method == "GET":
+        bins = BinLocation.objects.filter(**scope).select_related("warehouse").order_by("warehouse__code", "aisle", "rack", "bin_number")
+        return Response(BinLocationSerializer(bins, many=True).data)
+
+    if request.user.role not in ("BUSINESS_ADMIN", "WAREHOUSE_MANAGER"):
+        return Response({"detail": "Only Managers or Admins can create bins."}, status=status.HTTP_403_FORBIDDEN)
+
+    data = request.data.copy()
+    if "warehouse_id" in scope:
+        data["warehouse"] = scope["warehouse_id"]
+    serializer = BinLocationSerializer(data=data)
+    serializer.is_valid(raise_exception=True)
+    if serializer.validated_data["warehouse"].business_id != request.user.business_id:
+        return Response({"detail": "Invalid warehouse."}, status=status.HTTP_403_FORBIDDEN)
+    try:
+        bin_loc = serializer.save(business_id=request.user.business_id)
+    except IntegrityError:
+        return Response({"detail": "Bin coordinates or bin_code already exists."}, status=status.HTTP_409_CONFLICT)
+    return Response(BinLocationSerializer(bin_loc).data, status=status.HTTP_201_CREATED)
+
+
+@api_view(["GET", "POST"])
+@permission_classes([IsActiveAndNotRevoked, IsWarehouseManager])
+def product_list_create(request):
+    """List or create Products inside the Business catalog (FR-MGR-05)."""
+    if request.method == "GET":
+        products = Product.objects.for_tenant(request.user.business_id).order_by("-created_at")
+        return Response(ProductSerializer(products, many=True).data)
+
+    serializer = ProductSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    try:
+        product = serializer.save(business_id=request.user.business_id)
+    except IntegrityError:
+        return Response({"detail": "Duplicate SKU or Barcode inside your Business."}, status=status.HTTP_409_CONFLICT)
+    return Response(ProductSerializer(product).data, status=status.HTTP_201_CREATED)
+
+
+@api_view(["PATCH"])
+@permission_classes([IsActiveAndNotRevoked, IsWarehouseManager])
+def product_detail(request, pk):
+    """Update product fields or toggle active state and sync global stock cache."""
+    product = Product.objects.for_tenant(request.user.business_id).filter(pk=pk).first()
+    if not product:
+        return Response({"detail": "Product not found."}, status=status.HTTP_404_NOT_FOUND)
+    serializer = ProductSerializer(product, data=request.data, partial=True)
+    serializer.is_valid(raise_exception=True)
+    with transaction.atomic():
+        serializer.save()
+        transaction.on_commit(lambda: services.rebuild_redis_cache_for_business(request.user.business_id))
+    return Response(serializer.data)
+
+
+@api_view(["GET", "POST"])
+@permission_classes([IsActiveAndNotRevoked, HasReceiverDuty])
+def po_list_create(request):
     """
-    GET /api/inventory/stock-level/?sku=PHONE001
-    
-    Returns: { sku: "PHONE001", current_stock: 47 }
-    
-    ⭐ THIS IS THE MOST IMPORTANT PATTERN IN THE PROJECT ⭐
-    
-    We do NOT read a simple "stock" column on the Product table.
-    Instead, we SUM all StockMovement entries for this product:
-    
-      +100 (received)
-       -50 (sold)
-        -3 (lost/damaged)
-      ─────
-       47  ← This is the current stock!
-    
-    WHY THIS WAY?
-    1. Full audit trail — we know every single movement
-    2. Cannot be corrupted — math is always correct
-    3. Easy to debug — just look at the movement history
+    GET: Receiver & Manager see scheduled Expected POs inside their warehouse.
+    POST: Manager/Business Admin schedules a new Expected Inbound PO.
     """
-    # Step 1: Get the SKU from URL query parameters
-    # URL looks like: /api/inventory/stock-level/?sku=PHONE001
-    sku = request.query_params.get('sku')
-    
-    if not sku:
-        return Response(
-            {"error": "Please provide a 'sku' query parameter. Example: ?sku=PHONE001"},
-            status=status.HTTP_400_BAD_REQUEST
-        )
-    
-    # Step 2: Check if the product exists
-    if not Product.objects.filter(sku=sku).exists():
-        return Response(
-            {"error": f"Product with SKU '{sku}' not found."},
-            status=status.HTTP_404_NOT_FOUND
-        )
-    
-    # Step 3: Calculate current stock using the ledger
-    # This is the CRUCIAL LINE — the aggregate(Sum(...)) pattern.
-    #
-    # What happens in the database (SQL):
-    #   SELECT SUM(quantity) FROM inventory_stockmovement WHERE product__sku = 'PHONE001'
-    #
-    # .filter(product__sku=sku) — Only movements for this specific product
-    #   (the double underscore __ means "follow the relationship")
-    # .aggregate(Sum('quantity')) — Ask the DATABASE to add up all the quantities
-    #   This is done in SQL, NOT in Python — much faster for millions of rows!
-    result = StockMovement.objects.filter(product__sku=sku).aggregate(
-        total_stock=Sum('quantity')
+    scope = services.get_scoped_warehouse_filter(request.user)
+    if request.method == "GET":
+        pos = InboundPO.objects.filter(**scope).select_related("warehouse").prefetch_related("items__product").order_by("-created_at")
+        return Response(InboundPOSerializer(pos, many=True).data)
+
+    if request.user.role not in ("BUSINESS_ADMIN", "WAREHOUSE_MANAGER"):
+        return Response({"detail": "Only Warehouse Manager or Business Admin can schedule POs."}, status=status.HTTP_403_FORBIDDEN)
+
+    serializer = SchedulePOInputSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    try:
+        po = services.schedule_inbound_po(request.user, serializer.validated_data)
+    except IntegrityError:
+        return Response({"detail": "PO number already exists in your Business."}, status=status.HTTP_409_CONFLICT)
+    return Response(InboundPOSerializer(po).data, status=status.HTTP_201_CREATED)
+
+
+@api_view(["POST"])
+@permission_classes([IsActiveAndNotRevoked, IsWarehouseManager])
+def po_short_close(request, pk):
+    """POST /api/inventory/pos/<pk>/short-close/ — Close remaining partial PO balance."""
+    scope = services.get_scoped_warehouse_filter(request.user)
+    po = InboundPO.objects.filter(pk=pk, **scope).first()
+    if not po:
+        return Response({"detail": "PO not found."}, status=status.HTTP_404_NOT_FOUND)
+    po.status = InboundPO.Status.SHORT_CLOSED
+    po.save(update_fields=["status"])
+    return Response(InboundPOSerializer(po).data)
+
+
+@api_view(["POST"])
+@permission_classes([IsActiveAndNotRevoked, HasReceiverDuty])
+def gate_checkin(request):
+    """POST /api/inventory/gate/checkin/ — Verify box barcode / print QR & queue Put-Away."""
+    serializer = GateCheckinInputSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    http_code, payload = services.gate_checkin_item(
+        worker=request.user,
+        po_item_id=serializer.validated_data["po_item_id"],
+        scanned_barcode=serializer.validated_data["barcode"],
+        good_qty=serializer.validated_data["good_qty"],
+        damaged_qty=serializer.validated_data.get("damaged_qty", 0),
     )
-    
-    # Step 4: Handle the case where no movements exist yet
-    # If there are no StockMovement entries, Sum returns None, not 0.
-    # "or 0" converts None to 0.
-    current_stock = result['total_stock'] or 0
-    
-    # Step 5: Return the result
+    return Response(payload, status=http_code)
+
+
+@api_view(["GET"])
+@permission_classes([IsActiveAndNotRevoked, HasReceiverDuty])
+def putaway_queue(request):
+    """GET /api/inventory/putaway/queue/ — Lists PENDING_PUTAWAY & STRIKE_LOCKED batches."""
+    scope = services.get_scoped_warehouse_filter(request.user)
+    tasks = PutAwayTask.objects.filter(
+        status__in=[PutAwayTask.Status.PENDING_PUTAWAY, PutAwayTask.Status.STRIKE_LOCKED],
+        **scope,
+    ).select_related("product", "suggested_bin", "actual_bin", "placed_by").order_by("created_at")
+    return Response(PutAwayTaskSerializer(tasks, many=True).data)
+
+
+@api_view(["POST"])
+@permission_classes([IsActiveAndNotRevoked, HasReceiverDuty])
+def putaway_scan(request, pk):
+    """POST /api/inventory/putaway/<pk>/scan/ — Dual Bin+Product scan with 3-strike lock."""
+    serializer = PutAwayScanInputSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    http_code, payload = services.putaway_scan_to_shelf(
+        worker=request.user,
+        task_id=pk,
+        scanned_bin_code=serializer.validated_data["bin_code"],
+        scanned_barcode=serializer.validated_data["barcode"],
+        place_qty=serializer.validated_data.get("quantity"),
+    )
+    return Response(payload, status=http_code)
+
+
+@api_view(["GET"])
+@permission_classes([IsActiveAndNotRevoked, IsSupervisorOrManager])
+def verification_queue(request):
+    """GET /api/inventory/verify/queue/ — Pending Spot Checks & 3-Strike Locked alerts."""
+    scope = services.get_scoped_warehouse_filter(request.user)
+    tasks = PutAwayTask.objects.filter(
+        status__in=[PutAwayTask.Status.PENDING_VERIFICATION, PutAwayTask.Status.STRIKE_LOCKED],
+        **scope,
+    ).select_related("product", "suggested_bin", "actual_bin", "placed_by").order_by("-status", "created_at")
+    return Response(PutAwayTaskSerializer(tasks, many=True).data)
+
+
+@api_view(["POST"])
+@permission_classes([IsActiveAndNotRevoked, IsSupervisorOrManager])
+def verify_spot_check(request, pk):
+    """POST /api/inventory/verify/<pk>/complete/ — Supervisor/Manager spot-scans Shelf+Item."""
+    serializer = VerifySpotCheckInputSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    result = services.verify_putaway_spot_check(
+        task_id=pk,
+        verifier=request.user,
+        scanned_bin_code=serializer.validated_data["bin_code"],
+        scanned_barcode=serializer.validated_data["barcode"],
+        action=serializer.validated_data["action"],
+        actual_qty=serializer.validated_data.get("actual_qty"),
+        shortage_reason=serializer.validated_data.get("shortage_reason", ""),
+    )
+    return Response(result, status=status.HTTP_200_OK)
+
+
+@api_view(["POST"])
+@permission_classes([IsActiveAndNotRevoked, IsSupervisorOrManager])
+def unlock_strike_batch(request, pk):
+    """POST /api/inventory/verify/<pk>/unlock/ — Unlock or reject a 3-Strike batch."""
+    serializer = StrikeUnlockInputSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    task = services.unlock_strike_batch(
+        pk, request.user, serializer.validated_data["decision"], serializer.validated_data.get("notes", "")
+    )
+    return Response(PutAwayTaskSerializer(task).data)
+
+
+@api_view(["POST"])
+@permission_classes([IsActiveAndNotRevoked, IsWarehouseManager])
+def stock_adjustment(request):
+    """POST /api/inventory/adjustments/ — Record manual SHRINKAGE or ADJUSTMENT."""
+    serializer = StockAdjustmentInputSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    movement = services.apply_stock_adjustment(
+        manager=request.user,
+        bin_id=serializer.validated_data["bin_id"],
+        product_id=serializer.validated_data["product_id"],
+        movement_type=serializer.validated_data["movement_type"],
+        quantity_delta=serializer.validated_data["quantity_delta"],
+        reason_notes=serializer.validated_data["reason_notes"],
+    )
+    return Response(StockMovementSerializer(movement).data, status=status.HTTP_201_CREATED)
+
+
+@api_view(["GET"])
+@permission_classes([IsActiveAndNotRevoked, IsSupervisorOrManager])
+def stock_summary_and_ledger(request):
+    """
+    GET /api/inventory/ledger/ — Returns WarehouseStock summary + immutable StockMovement history.
+    Supports ?export=csv for Manager financial audits.
+    """
+    scope = services.get_scoped_warehouse_filter(request.user)
+    sku = request.query_params.get("sku")
+    movement_type = request.query_params.get("movement_type")
+
+    movements = StockMovement.objects.filter(**scope).select_related("warehouse", "bin", "product", "performed_by").order_by("-created_at")
+    if sku:
+        movements = movements.filter(product__sku=sku)
+    if movement_type:
+        movements = movements.filter(movement_type=movement_type)
+
+    if request.query_params.get("export") == "csv":
+        response = HttpResponse(content_type="text/csv")
+        response["Content-Disposition"] = 'attachment; filename="stock_ledger.csv"'
+        writer = csv.writer(response)
+        writer.writerow(["ID", "Warehouse", "Bin", "SKU", "Product", "Type", "Quantity", "Reference", "Notes", "User", "Timestamp"])
+        for m in movements.iterator():
+            writer.writerow([
+                m.id, m.warehouse.code, m.bin.bin_code, m.product.sku, m.product.name,
+                m.movement_type, m.quantity, m.reference, m.reason_notes,
+                m.performed_by.username if m.performed_by else "", m.created_at.isoformat(),
+            ])
+        return response
+
+    balances = WarehouseStock.objects.filter(**scope).select_related("warehouse", "product").order_by("warehouse__code", "product__sku")
     return Response({
-        "sku": sku,
-        "current_stock": current_stock,
+        "balances": WarehouseStockSerializer(balances, many=True).data,
+        "movements": StockMovementSerializer(movements[:200], many=True).data,
     })
 
 
-# =============================================================================
-# 9. STOCK MOVEMENTS — View the full movement history
-# =============================================================================
-@api_view(['GET'])
-@permission_classes([permissions.IsAuthenticated])
-def stock_movement_list(request):
-    """
-    GET /api/inventory/stock-movements/          — All movements
-    GET /api/inventory/stock-movements/?sku=XYZ  — Movements for a specific product
-    
-    This shows the complete audit trail — every single stock change ever recorded.
-    Results are ordered by most recent first (newest at the top).
-    
-    OPTIONAL FILTER:
-    If you add ?sku=PHONE001 to the URL, it only shows movements for that product.
-    """
-    # Start with ALL movements, sorted by newest first
-    movements = StockMovement.objects.all().order_by('-created_at')
-    
-    # Optional filter: if ?sku=... is in the URL, filter by that product
-    sku = request.query_params.get('sku')
-    if sku:
-        # product__sku means: "follow the 'product' relationship, then check the 'sku' field"
-        movements = movements.filter(product__sku=sku)
-    
-    # Serialize the list of movements to JSON
-    serializer = StockMovementSerializer(movements, many=True)
-    return Response(serializer.data)
+@api_view(["GET"])
+@permission_classes([IsActiveAndNotRevoked, IsFloorStaff])
+def floor_item_lookup(request):
+    """GET /api/inventory/lookup/?barcode= — Worker scans item to locate bins & counts."""
+    code = request.query_params.get("barcode", "").strip()
+    if not code:
+        return Response({"detail": "Provide ?barcode= or SKU."}, status=status.HTTP_400_BAD_REQUEST)
+
+    scope = services.get_scoped_warehouse_filter(request.user)
+    product = Product.objects.for_tenant(request.user.business_id).filter(barcode=code).first()
+    if not product:
+        product = Product.objects.for_tenant(request.user.business_id).filter(sku=code).first()
+    if not product:
+        return Response({"detail": "Unknown barcode/SKU in your Business."}, status=status.HTTP_404_NOT_FOUND)
+
+    bin_rows = BinInventory.objects.filter(product=product, physical_qty__gt=0, **scope).select_related("bin", "warehouse")
+    wh_rows = WarehouseStock.objects.filter(product=product, **scope).select_related("warehouse")
+    return Response({
+        "product": ProductSerializer(product).data,
+        "bins": [
+            {"bin_code": b.bin.bin_code, "warehouse_code": b.warehouse.code, "physical_qty": b.physical_qty, "reserved_pick_qty": b.reserved_pick_qty}
+            for b in bin_rows
+        ],
+        "warehouse_totals": WarehouseStockSerializer(wh_rows, many=True).data,
+    })
+
+
+@api_view(["POST"])
+@permission_classes([IsActiveAndNotRevoked, IsBusinessAdmin])
+def trigger_cache_rebuild(request):
+    """POST /api/inventory/admin/rebuild-cache/ — Force-resync Redis from PostgreSQL WarehouseStock."""
+    services.rebuild_redis_cache_for_business(request.user.business_id)
+    return Response({"message": "Redis stock & pincode caches rebuilt cleanly."})

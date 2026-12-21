@@ -1,41 +1,63 @@
 from django.contrib import admin
-from .models import Warehouse, BinLocation, Product, StockMovement
+from .models import (
+    BinInventory,
+    BinLocation,
+    InboundPO,
+    InboundPOItem,
+    Product,
+    PutAwayTask,
+    StaffWarehouseAssignment,
+    StockMovement,
+    Warehouse,
+    WarehousePincode,
+    WarehouseStock,
+)
 
-# ModelAdmin classes allow us to customize how models look in the Django admin panel.
 
 @admin.register(Warehouse)
 class WarehouseAdmin(admin.ModelAdmin):
-    # list_display controls which columns are shown on the list page.
-    list_display = ('name', 'is_active', 'created_at')
-    # list_filter adds a sidebar to filter results (e.g. show only active warehouses).
-    list_filter = ('is_active',)
-    # search_fields adds a search bar that looks up these specific fields.
-    search_fields = ('name', 'address')
+    list_display = ("name", "code", "business", "city", "state", "pincode", "is_active")
+    list_filter = ("business", "is_active", "state")
+
+
+@admin.register(WarehousePincode)
+class WarehousePincodeAdmin(admin.ModelAdmin):
+    list_display = ("pincode", "warehouse", "priority", "estimated_days", "business")
+    list_filter = ("business", "warehouse")
+
+
+@admin.register(StaffWarehouseAssignment)
+class StaffWarehouseAssignmentAdmin(admin.ModelAdmin):
+    list_display = ("user", "warehouse", "worker_duty", "business", "is_active")
+    list_filter = ("business", "warehouse", "worker_duty", "is_active")
+
 
 @admin.register(BinLocation)
 class BinLocationAdmin(admin.ModelAdmin):
-    list_display = ('__str__', 'warehouse', 'aisle', 'rack', 'bin_number')
-    list_filter = ('warehouse', 'aisle')
-    search_fields = ('aisle', 'rack', 'bin_number')
+    list_display = ("bin_code", "warehouse", "aisle", "rack", "bin_number", "is_active")
+    list_filter = ("warehouse", "is_active")
+
 
 @admin.register(Product)
 class ProductAdmin(admin.ModelAdmin):
-    list_display = ('sku', 'name', 'price', 'is_active')
-    list_filter = ('is_active',)
-    search_fields = ('sku', 'name')
-    # list_editable allows you to edit fields directly from the list view!
-    list_editable = ('price', 'is_active')
+    list_display = ("sku", "barcode", "is_auto_barcode", "name", "price", "gst_rate", "business", "is_active")
+    list_filter = ("business", "is_active", "category")
+
+
+admin.site.register(InboundPO)
+admin.site.register(InboundPOItem)
+admin.site.register(PutAwayTask)
+admin.site.register(WarehouseStock)
+admin.site.register(BinInventory)
+
 
 @admin.register(StockMovement)
 class StockMovementAdmin(admin.ModelAdmin):
-    list_display = ('product', 'movement_type', 'quantity', 'location', 'created_at')
-    list_filter = ('movement_type', 'created_at')
-    search_fields = ('product__sku', 'product__name', 'reference')
-    # Movements should generally be read-only in the admin panel to enforce the ledger.
-    # You can customize permissions so people can't edit or delete them.
-    
+    list_display = ("id", "business", "warehouse", "bin", "product", "movement_type", "quantity", "reference", "created_at")
+    list_filter = ("movement_type", "warehouse", "business")
+
     def has_change_permission(self, request, obj=None):
         return False
-        
+
     def has_delete_permission(self, request, obj=None):
         return False

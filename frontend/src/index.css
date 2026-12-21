@@ -1,7 +1,200 @@
 @import "tailwindcss";
 
+:root {
+  --neu-bg: #e6ebf2;
+  --neu-card: #e9eef5;
+  --neu-text: #162032;
+  --neu-muted: #516078;
+  --neu-shadow-dark: rgba(163, 177, 198, 0.65);
+  --neu-shadow-light: rgba(255, 255, 255, 0.9);
+  --neu-primary: #3b5bdb;
+  --neu-success: #0d9488;
+  --neu-danger: #e11d48;
+  --neu-warning: #d97706;
+}
+
+* {
+  box-sizing: border-box;
+}
+
 body {
   margin: 0;
-  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
-  background-color: #f3f4f6; /* Tailwind gray-100 */
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+  background-color: var(--neu-bg);
+  color: var(--neu-text);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Core Raised Neumorphism Surface */
+.neu-card {
+  background: var(--neu-card);
+  border-radius: 22px;
+  border: 1px solid rgba(255, 255, 255, 0.6);
+  box-shadow:
+    8px 8px 18px var(--neu-shadow-dark),
+    -8px -8px 18px var(--neu-shadow-light);
+}
+
+.neu-card-sm {
+  background: var(--neu-card);
+  border-radius: 16px;
+  border: 1px solid rgba(255, 255, 255, 0.55);
+  box-shadow:
+    5px 5px 12px var(--neu-shadow-dark),
+    -5px -5px 12px var(--neu-shadow-light);
+}
+
+/* Recessed / Pressed Surface for Inputs & Scanner Boxes */
+.neu-inset {
+  background: #e1e7ef;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  box-shadow:
+    inset 4px 4px 8px rgba(163, 177, 198, 0.65),
+    inset -4px -4px 8px rgba(255, 255, 255, 0.85);
+}
+
+.neu-input {
+  width: 100%;
+  background: #e1e7ef;
+  color: var(--neu-text);
+  border-radius: 14px;
+  border: 1.5px solid rgba(255, 255, 255, 0.45);
+  padding: 12px 15px;
+  font-size: 0.95rem;
+  font-weight: 500;
+  outline: none;
+  box-shadow:
+    inset 4px 4px 8px rgba(163, 177, 198, 0.6),
+    inset -4px -4px 8px rgba(255, 255, 255, 0.85);
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.neu-input:focus {
+  border-color: var(--neu-primary);
+  box-shadow:
+    inset 3px 3px 6px rgba(163, 177, 198, 0.65),
+    inset -3px -3px 6px rgba(255, 255, 255, 0.9),
+    0 0 0 3px rgba(59, 91, 219, 0.18);
+}
+
+/* Tactile Neumorphic Push Buttons */
+.neu-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 10px 18px;
+  border-radius: 14px;
+  font-weight: 700;
+  font-size: 0.92rem;
+  cursor: pointer;
+  border: 1px solid rgba(255, 255, 255, 0.65);
+  background: var(--neu-card);
+  color: var(--neu-text);
+  box-shadow:
+    5px 5px 11px var(--neu-shadow-dark),
+    -5px -5px 11px var(--neu-shadow-light);
+  transition: all 0.14s ease;
+  user-select: none;
+}
+
+.neu-btn:hover:not(:disabled) {
+  transform: translateY(-1px);
+  box-shadow:
+    7px 7px 14px var(--neu-shadow-dark),
+    -7px -7px 14px var(--neu-shadow-light);
+}
+
+.neu-btn:active:not(:disabled),
+.neu-btn-active {
+  transform: translateY(1px);
+  box-shadow:
+    inset 4px 4px 8px rgba(163, 177, 198, 0.68),
+    inset -4px -4px 8px rgba(255, 255, 255, 0.88);
+}
+
+.neu-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.neu-btn-primary {
+  background: linear-gradient(145deg, #4466eb, #3350c9);
+  color: #ffffff;
+  border-color: rgba(255, 255, 255, 0.25);
+  box-shadow:
+    5px 5px 12px rgba(59, 91, 219, 0.35),
+    -4px -4px 10px rgba(255, 255, 255, 0.8);
+}
+
+.neu-btn-primary:hover:not(:disabled) {
+  background: linear-gradient(145deg, #3b5bdb, #2d47b5);
+}
+
+.neu-btn-success {
+  background: linear-gradient(145deg, #10b981, #0d9488);
+  color: #ffffff;
+  border-color: rgba(255, 255, 255, 0.25);
+  box-shadow:
+    5px 5px 12px rgba(13, 148, 136, 0.35),
+    -4px -4px 10px rgba(255, 255, 255, 0.8);
+}
+
+.neu-btn-danger {
+  background: linear-gradient(145deg, #f43f5e, #e11d48);
+  color: #ffffff;
+  border-color: rgba(255, 255, 255, 0.25);
+  box-shadow:
+    5px 5px 12px rgba(225, 29, 72, 0.35),
+    -4px -4px 10px rgba(255, 255, 255, 0.8);
+}
+
+.neu-btn-warning {
+  background: linear-gradient(145deg, #f59e0b, #d97706);
+  color: #ffffff;
+  border-color: rgba(255, 255, 255, 0.25);
+  box-shadow:
+    5px 5px 12px rgba(217, 119, 6, 0.35),
+    -4px -4px 10px rgba(255, 255, 255, 0.8);
+}
+
+/* Status Pill Badges */
+.neu-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 11px;
+  border-radius: 9999px;
+  font-size: 0.75rem;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+  box-shadow:
+    inset 2px 2px 4px rgba(163, 177, 198, 0.45),
+    inset -2px -2px 4px rgba(255, 255, 255, 0.8);
+}
+
+/* Worker Floor Screen Full Flash Animations */
+@keyframes pulse-flash {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.92; }
+}
+
+.floor-flash {
+  animation: pulse-flash 0.5s ease-in-out 2;
+}
+
+@media print {
+  .no-print {
+    display: none !important;
+  }
+  body {
+    background: #ffffff !important;
+  }
+  .neu-card, .neu-card-sm {
+    box-shadow: none !important;
+    border: 1px solid #cbd5e1 !important;
+    background: #ffffff !important;
+  }
 }

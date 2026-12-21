@@ -1,375 +1,450 @@
 """
-orders/views.py — Function-Based Views (FBV)
+orders/views.py
 
-This is the MOST IMPORTANT file in the entire project because it contains:
-1. The CONCURRENT CHECKOUT logic (preventing two users from buying the last item)
-2. The STATE MACHINE enforcement (preventing invalid order status changes)
-
-KEY CONCEPTS USED HERE:
-- @transaction.atomic — Makes ALL database operations succeed or fail together
-- select_for_update() — LOCKS a database row so no one else can touch it
-- aggregate(Sum(...)) — Calculates stock from the ledger in the database
+Function-Based Views (@api_view) covering Storefront Catalog/Cart/Checkout,
+Mock/Gateway Webhooks, Customer Order History/Cancel, Picker Floor Scanning,
+Put-Back Returns, and Manager Order Controls (Delivery Mark & Cancellation).
 """
 
+from django.db import transaction
+from django.utils import timezone
+from rest_framework import permissions, status
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.response import Response
-from rest_framework import status, permissions
-from rest_framework.exceptions import ValidationError
-from django.db import transaction
-from django.db.models import Sum
-from django.shortcuts import get_object_or_404
-from decimal import Decimal
 
-from .models import Order, OrderItem, VALID_TRANSITIONS
-from .serializers import (
-    OrderSerializer,
-    PlaceOrderSerializer,
-    UpdateOrderStatusSerializer,
+from erp_core.exceptions import ConflictError
+from erp_core.mixins import lock_rows
+from inventory.models import BinInventory, Product
+from inventory.services import get_scoped_warehouse_filter
+from users.permissions import (
+    HasPickerDuty,
+    IsActiveAndNotRevoked,
+    IsSupervisorOrManager,
+    IsWarehouseManager,
 )
-from inventory.models import Product, StockMovement, BinLocation
-from users.permissions import IsPickerOrAbove, IsOwnerOrAdmin
+from .models import (
+    Cart,
+    CartItem,
+    CheckoutSession,
+    FulfillmentShipment,
+    Order,
+    PutBackTask,
+    SellerPayout,
+    derive_and_save_order_status,
+)
+from .serializers import (
+    CancelOrderInputSerializer,
+    CartAddInputSerializer,
+    CheckoutInitiateInputSerializer,
+    ConfirmPutBackInputSerializer,
+    CustomerOrderSerializer,
+    FloorShipmentSerializer,
+    PutBackTaskSerializer,
+    ReportProblemInputSerializer,
+    ScanItemInputSerializer,
+    SellerPayoutSerializer,
+    WebhookInputSerializer,
+    build_checkout_session_payload,
+)
+from . import services
 
 
-# =============================================================================
-# 1. PLACE ORDER — The Concurrent Checkout (⭐ MOST CRITICAL VIEW ⭐)
-# =============================================================================
-@api_view(['POST'])
-@permission_classes([permissions.IsAuthenticated])
-@transaction.atomic  # ← This wraps the ENTIRE function in a database transaction
-def place_order(request):
-    """
-    POST /api/orders/place/
-    
-    Accepts:
-    {
-        "items": [
-            {"sku": "PHONE001", "quantity": 2},
-            {"sku": "CASE001", "quantity": 1}
-        ],
-        "shipping_address_id": 1,
-        "billing_address_id": 2,
-        "notes": "Please gift wrap"
-    }
-    
-    ⭐ THE CONCURRENCY PROBLEM (Why this code is complex):
-    
-    Imagine there's 1 iPhone left in stock.
-    User A and User B both click "Buy" at the exact same millisecond.
-    
-    WITHOUT our protection:
-      User A reads stock → 1 remaining → creates order → stock becomes 0
-      User B reads stock → 1 remaining → creates order → stock becomes -1 ❌
-      BOTH users "bought" the last iPhone! This is a RACE CONDITION.
-    
-    WITH our protection (select_for_update):
-      User A LOCKS the iPhone row → reads stock (1) → buys it → UNLOCKS
-      User B tries to lock → WAITS... → finally locks → reads stock (0) → REJECTED ✅
-      Only ONE user gets the last iPhone. Problem solved!
-    
-    STEP BY STEP:
-    1. Validate the incoming order data
-    2. Sort items by SKU (prevents deadlocks)
-    3. For EACH item:
-       a. LOCK the product row in the database
-       b. Calculate current stock from the ledger
-       c. If not enough stock → error (everything rolls back!)
-       d. Record the price and prepare the deduction
-    4. Create the Order
-    5. Create all OrderItems
-    6. Create NEGATIVE StockMovement entries (stock goes down)
-    7. Return the created order
-    """
-    
-    # ── STEP 1: Validate the incoming data ──────────────────────────
-    serializer = PlaceOrderSerializer(data=request.data)
-    serializer.is_valid(raise_exception=True)
-    
-    data = serializer.validated_data
-    items_data = data['items']
-    
-    # These lists will hold the items and movements we need to create later
-    total_amount = Decimal('0.00')
-    order_items_to_create = []
-    stock_movements_to_create = []
-    
-    # ── STEP 2: Sort items by SKU to prevent deadlocks ──────────────
-    #
-    # WHAT IS A DEADLOCK?
-    # Imagine two requests happening at the same time:
-    #   Request A: locks Product "CASE", then tries to lock "PHONE"
-    #   Request B: locks Product "PHONE", then tries to lock "CASE"
-    #   Both are waiting for each other → DEADLOCK (stuck forever!)
-    #
-    # By sorting alphabetically, BOTH requests lock in the same order:
-    #   Request A: locks "CASE" first, then "PHONE"
-    #   Request B: tries to lock "CASE" → waits for A → no deadlock!
-    items_data.sort(key=lambda x: x['sku'])
-    
-    # ── STEP 3: Process each item ──────────────────────────────────
-    for item in items_data:
-        sku = item['sku']
-        requested_quantity = item['quantity']
-        
-        # ── STEP 3a: LOCK the product row ──────────────────────────
-        #
-        # select_for_update() tells the database:
-        # "Lock this row. Nobody else can read or modify it until my transaction ends."
-        #
-        # If another request tries to access this row, it will WAIT right here
-        # until our @transaction.atomic block finishes (either commits or rolls back).
-        #
-        # This is like putting a "Do Not Disturb" sign on the product.
-        product = Product.objects.select_for_update().get(sku=sku)
-        
-        # ── STEP 3b: Calculate current stock from the ledger ───────
-        #
-        # We SUM all StockMovement quantities for this product:
-        #   +100 (received) - 50 (sold) - 3 (damaged) = 47 in stock
-        #
-        # .aggregate(Sum('quantity')) asks the DATABASE to do the math.
-        # This is an SQL query, not Python — much faster!
-        stock_result = StockMovement.objects.filter(
-            product=product
-        ).aggregate(
-            total=Sum('quantity')
+@api_view(["GET"])
+@permission_classes([permissions.AllowAny])
+def public_catalog_list(request):
+    """GET /api/orders/catalog/ — Global catalog browsing + optional pincode check."""
+    return Response(services.list_public_catalog(request.query_params))
+
+
+@api_view(["GET"])
+@permission_classes([permissions.AllowAny])
+def check_pincode_buyability(request, pk):
+    """GET /api/orders/catalog/<pk>/availability/?pincode=110001 — Zero warehouse leaks."""
+    pincode = request.query_params.get("pincode", "").strip()
+    if len(pincode) != 6 or not pincode.isdigit():
+        return Response({"detail": "Please provide a valid 6-digit pincode."}, status=status.HTTP_400_BAD_REQUEST)
+    product = Product.objects.select_related("business").filter(pk=pk).first()
+    if not product:
+        return Response({"detail": "Product not found."}, status=status.HTTP_404_NOT_FOUND)
+    return Response(services.check_product_pincode_buyability(product, pincode))
+
+
+@api_view(["GET", "POST", "DELETE"])
+@permission_classes([IsActiveAndNotRevoked])
+def cart_manage(request):
+    """GET/POST/DELETE /api/orders/cart/ — Multi-Seller Shopping Cart with B2B GST rebate math."""
+    cart, _ = Cart.objects.get_or_create(customer=request.user)
+
+    if request.method == "DELETE":
+        prod_id = request.query_params.get("product_id")
+        if prod_id:
+            cart.items.filter(product_id=prod_id).delete()
+        else:
+            cart.items.all().delete()
+        if not cart.items.exists() and cart.business_id:
+            cart.business = None
+            cart.save(update_fields=["business"])
+        return Response({"message": "Cart updated."})
+
+    if request.method == "POST":
+        if "delivery_pincode" in request.data and "product_id" not in request.data:
+            pin = str(request.data["delivery_pincode"]).strip()
+            if len(pin) == 6 and pin.isdigit():
+                cart.delivery_pincode = pin
+                cart.save(update_fields=["delivery_pincode"])
+        else:
+            serializer = CartAddInputSerializer(data=request.data)
+            serializer.is_valid(raise_exception=True)
+            data = serializer.validated_data
+            prod = Product.objects.select_related("business").filter(
+                id=data["product_id"], is_active=True, business__is_active=True
+            ).first()
+            if not prod:
+                return Response({"detail": "Product not available."}, status=status.HTTP_404_NOT_FOUND)
+
+            if data.get("clear_existing_business"):
+                cart.items.all().delete()
+
+            ci, created = CartItem.objects.get_or_create(cart=cart, product=prod, defaults={"quantity": data["quantity"]})
+            if not created:
+                ci.quantity = min(10, data["quantity"])
+                ci.save()
+
+    from decimal import Decimal, ROUND_HALF_UP
+    profile = getattr(request.user, "customer_profile", None)
+    # Normal B2C buyers pay normal tax-included bill; B2B buyers with verified GSTIN receive GST discount!
+    is_b2b = bool(profile and profile.account_type == "BUSINESS" and profile.tax_id)
+
+    items_out = []
+    seller_buckets = {}
+    base_subtotal = Decimal("0.00")
+    tax_total = Decimal("0.00")
+    for ci in cart.items.select_related("product", "product__business").order_by("product__business__name", "id"):
+        pin_status = services.check_product_pincode_buyability(ci.product, cart.delivery_pincode) if len(cart.delivery_pincode) == 6 else None
+        unit_base = ci.product.price
+        unit_incl, unit_tax = services.compute_tax_inclusive_price(unit_base, ci.product.gst_rate)
+        line_base = (unit_base * ci.quantity).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        line_tax = (line_base * ci.product.gst_rate / Decimal("100.00")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        line_incl = line_base + line_tax
+        base_subtotal += line_base
+        tax_total += line_tax
+
+        item_payload = {
+            "product_id": ci.product_id,
+            "business_id": ci.product.business_id,
+            "business_name": ci.product.business.name,
+            "sku": ci.product.sku,
+            "name": ci.product.name,
+            "image_url": ci.product.image_url,
+            "unit_price": str(unit_base),
+            "unit_tax": str(unit_tax),
+            "unit_price_with_tax": str(unit_incl),
+            "gst_rate": str(ci.product.gst_rate),
+            "quantity": ci.quantity,
+            "line_subtotal": str(line_base),
+            "line_total_with_tax": str(line_incl),
+            "pincode_check": pin_status,
+        }
+        items_out.append(item_payload)
+
+        grp = seller_buckets.setdefault(
+            ci.product.business_id,
+            {
+                "business_id": ci.product.business_id,
+                "business_name": ci.product.business.name,
+                "base_acc": Decimal("0.00"),
+                "tax_acc": Decimal("0.00"),
+                "items": [],
+            },
         )
-        current_stock = stock_result['total'] or 0  # None becomes 0
-        
-        # ── STEP 3c: Check if enough stock is available ────────────
-        #
-        # If stock < requested, we raise an error.
-        # Because of @transaction.atomic, ALL database changes in this function
-        # are UNDONE (rolled back). No partial order, no partial stock deduction.
-        if current_stock < requested_quantity:
-            raise ValidationError(
-                f"Insufficient stock for SKU: {sku}. "
-                f"Available: {current_stock}, Requested: {requested_quantity}"
-            )
-        
-        # ── STEP 3d: Calculate cost and prepare the OrderItem ──────
-        #
-        # We save product.price as "locked_price" — if the product price
-        # changes tomorrow, this order still shows TODAY's price.
-        line_cost = product.price * requested_quantity
-        total_amount += line_cost
-        
-        order_items_to_create.append({
-            'product': product,
-            'quantity': requested_quantity,
-            'locked_price': product.price,  # ← Price is "locked" at this moment
+        grp["base_acc"] += line_base
+        grp["tax_acc"] += line_tax
+        grp["items"].append(item_payload)
+
+    seller_groups = []
+    for grp in seller_buckets.values():
+        g_incl = grp["base_acc"] + grp["tax_acc"]
+        g_disc = grp["tax_acc"] if is_b2b else Decimal("0.00")
+        seller_groups.append({
+            "business_id": grp["business_id"],
+            "business_name": grp["business_name"],
+            "subtotal": f"{grp['base_acc']:.2f}",
+            "estimated_tax": f"{grp['tax_acc']:.2f}",
+            "tax_inclusive_subtotal": f"{g_incl:.2f}",
+            "b2b_discount": f"{g_disc:.2f}",
+            "payable_total": f"{(g_incl - g_disc):.2f}",
+            "items": grp["items"],
         })
-        
-        # ── STEP 3e: Prepare the stock deduction ───────────────────
-        #
-        # We find where this product was last received to record the movement location.
-        first_location = StockMovement.objects.filter(
-            product=product, quantity__gt=0
-        ).values_list('location', flat=True).first()
-        
-        stock_movements_to_create.append(
-            StockMovement(
-                product=product,
-                location_id=first_location or BinLocation.objects.first().id,
-                quantity=-requested_quantity,  # ← NEGATIVE = stock goes DOWN
-                movement_type='SALE',
-                reference='Order checkout',
-                performed_by=request.user,
-            )
-        )
-    
-    # ── STEP 4: Create the Order ────────────────────────────────────
-    #
-    # All items have been validated — stock is available for everything.
-    # Now we create the actual Order in the database.
-    order = Order.objects.create(
-        customer=request.user,
-        status=Order.PAID,  # We assume payment was successful
-        total_amount=total_amount,
-        shipping_address_id=data.get('shipping_address_id'),
-        billing_address_id=data.get('billing_address_id'),
-        notes=data.get('notes', ''),
-    )
-    
-    # ── STEP 5: Create all OrderItems ───────────────────────────────
-    for item_data in order_items_to_create:
-        OrderItem.objects.create(
-            order=order,
-            product=item_data['product'],
-            quantity=item_data['quantity'],
-            locked_price=item_data['locked_price'],
-        )
-    
-    # ── STEP 6: Deduct stock from the ledger ────────────────────────
-    #
-    # bulk_create() inserts ALL movements in a single SQL query.
-    # This is MUCH faster than creating them one by one in a loop.
-    # For 10 items, it's 1 query instead of 10.
-    StockMovement.objects.bulk_create(stock_movements_to_create)
-    
-    # ── STEP 7: Return the created order ────────────────────────────
-    #
-    # At this point, @transaction.atomic COMMITS all the changes.
-    # The product locks are released, and other requests can proceed.
-    response_serializer = OrderSerializer(order)
-    return Response(response_serializer.data, status=status.HTTP_201_CREATED)
+
+    tax_inclusive_total = base_subtotal + tax_total
+    b2b_discount = tax_total if is_b2b else Decimal("0.00")
+    payable_total = tax_inclusive_total - b2b_discount
+
+    return Response({
+        "seller_count": len(seller_groups),
+        "seller_groups": seller_groups,
+        "delivery_pincode": cart.delivery_pincode,
+        "is_b2b": is_b2b,
+        "subtotal": f"{base_subtotal:.2f}",
+        "estimated_tax": f"{tax_total:.2f}",
+        "tax_inclusive_subtotal": f"{tax_inclusive_total:.2f}",
+        "b2b_discount": f"{b2b_discount:.2f}",
+        "payable_total": f"{payable_total:.2f}",
+        "items": items_out,
+    })
 
 
-# =============================================================================
-# 2. ORDER LIST — View orders (different results based on user role)
-# =============================================================================
-@api_view(['GET'])
-@permission_classes([permissions.IsAuthenticated])
-def order_list(request):
-    """
-    GET /api/orders/
-    
-    ROLE-BASED FILTERING:
-    - Admin / Warehouse Manager → See ALL orders from ALL customers
-    - Customer / Picker → See only THEIR OWN orders
-    
-    This is a common pattern in multi-tenant applications.
-    Same endpoint, different results depending on who's asking.
-    """
-    user = request.user
-    
-    if user.role in ['ADMIN', 'WAREHOUSE_MANAGER']:
-        # Staff can see everything
-        orders = Order.objects.all().order_by('-created_at')
-    else:
-        # Regular users only see their own orders
-        # .filter(customer=user) means: WHERE customer_id = current_user.id
-        orders = Order.objects.filter(customer=user).order_by('-created_at')
-    
-    serializer = OrderSerializer(orders, many=True)
-    return Response(serializer.data)
-
-
-# =============================================================================
-# 3. ORDER DETAIL — View a single order
-# =============================================================================
-@api_view(['GET'])
-@permission_classes([permissions.IsAuthenticated])
-def order_detail(request, pk):
-    """
-    GET /api/orders/<pk>/
-    
-    View details of a specific order.
-    
-    SECURITY: Users can only view their OWN orders.
-    Admins can view any order.
-    This prevents User A from seeing User B's order by guessing the ID.
-    """
-    order = get_object_or_404(Order, pk=pk)
-    
-    # Security check: is this the user's own order?
-    if request.user.role != 'ADMIN' and order.customer != request.user:
-        return Response(
-            {"error": "You don't have permission to view this order."},
-            status=status.HTTP_403_FORBIDDEN
-        )
-    
-    serializer = OrderSerializer(order)
-    return Response(serializer.data)
-
-
-# =============================================================================
-# 4. UPDATE ORDER STATUS — State Machine Enforcement
-# =============================================================================
-@api_view(['PATCH'])
-@permission_classes([permissions.IsAuthenticated, IsPickerOrAbove])
-def update_order_status(request, pk):
-    """
-    PATCH /api/orders/<pk>/status/
-    
-    Accepts: { "new_status": "PACKED" }
-    
-    THE STATE MACHINE:
-    An order can only move through statuses in a specific sequence:
-    
-      DRAFT → PAID → PACKED → SHIPPED → DELIVERED
-        ↓       ↓
-      CANCELLED ←┘
-    
-    INVALID TRANSITIONS ARE REJECTED:
-    - DRAFT → SHIPPED  ❌ (can't skip PAID and PACKED!)
-    - DELIVERED → DRAFT ❌ (can't go backwards!)
-    - CANCELLED → PAID  ❌ (once cancelled, it's over!)
-    
-    HOW IT WORKS:
-    1. Get the current order and its current status.
-    2. Look up the current status in VALID_TRANSITIONS dictionary.
-    3. Check if the requested new_status is in the allowed list.
-    4. If allowed → update. If not → reject with 400 error.
-    
-    ONLY warehouse staff (Picker, Manager, Admin) can change order statuses.
-    Customers cannot change their order status.
-    """
-    # Step 1: Get the order
-    order = get_object_or_404(Order, pk=pk)
-    
-    # Step 2: Validate the status transition using the serializer
-    # We pass instance=order so the serializer knows the CURRENT status
-    serializer = UpdateOrderStatusSerializer(instance=order, data=request.data)
+@api_view(["POST"])
+@permission_classes([IsActiveAndNotRevoked])
+def initiate_checkout(request):
+    """POST /api/orders/checkout/initiate/ — Combined Multi-Seller Soft-Hold + CheckoutSession."""
+    serializer = CheckoutInitiateInputSerializer(data=request.data)
     serializer.is_valid(raise_exception=True)
-    
-    new_status = serializer.validated_data['new_status']
-    
-    # Step 3: Update the status
-    order.status = new_status
-    order.save()
-    
-    # Step 4: Trigger background task when order is PACKED
-    #
-    # When a worker marks an order as "PACKED", we want to:
-    #   - Generate an invoice PDF
-    #   - Email it to the customer
-    #
-    # We do this in the BACKGROUND using Celery because:
-    #   - Generating a PDF might take 2-3 seconds
-    #   - Sending an email might take 3-5 seconds
-    #   - We don't want the worker's screen to freeze for 5-8 seconds!
-    #   - .delay() sends the task to the Celery worker queue and returns immediately
-    if new_status == Order.PACKED:
-        try:
-            from orders.tasks import generate_and_email_invoice
-            generate_and_email_invoice.delay(order.id)
-        except Exception:
-            # If Redis/Celery is not running, we log the error but DON'T crash.
-            # The order status update is the critical part — the invoice email
-            # is a nice-to-have that can be retried later.
-            import logging
-            logging.getLogger(__name__).warning(
-                f"Could not queue invoice task for order #{order.id}. "
-                "Is Redis/Celery running?"
-            )
-    
-    # Step 5: Return the updated order
-    response_serializer = OrderSerializer(order)
-    return Response(response_serializer.data)
+    data = serializer.validated_data
+    idem_key = request.headers.get("Idempotency-Key") or data.get("idempotency_key") or None
+    session = services.initiate_checkout(
+        customer=request.user,
+        shipping_address_id=data["shipping_address_id"],
+        billing_address_id=data.get("billing_address_id"),
+        items_override=data.get("items"),
+        idempotency_key=idem_key,
+    )
+    return Response(build_checkout_session_payload(session), status=status.HTTP_201_CREATED)
 
 
-# =============================================================================
-# 5. PENDING ORDERS — Orders waiting to be packed
-# =============================================================================
-@api_view(['GET'])
-@permission_classes([permissions.IsAuthenticated, IsPickerOrAbove])
-def pending_orders(request):
-    """
-    GET /api/orders/pending/
-    
-    Returns all orders with status = PAID.
-    These are orders that have been paid for but not yet packed.
-    
-    WHO USES THIS?
-    Warehouse workers open this page on their tablet/phone.
-    They see a list of orders that need to be picked, packed, and shipped.
-    Each order tells them which products to grab and from which bin location.
-    
-    Orders are sorted by oldest first (FIFO — First In, First Out).
-    The oldest orders should be packed first.
-    """
-    # Filter for only PAID orders, sorted by creation time (oldest first)
-    orders = Order.objects.filter(status=Order.PAID).order_by('created_at')
-    
-    serializer = OrderSerializer(orders, many=True)
-    return Response(serializer.data)
+@api_view(["POST"])
+@permission_classes([IsActiveAndNotRevoked])
+def retry_payment(request, pk):
+    """POST /api/orders/checkout/<pk>/retry/ — 1-Click Retry for single Order or combined session."""
+    order = Order.objects.filter(pk=pk, customer=request.user).select_related("checkout_session").first()
+    if order:
+        if order.status != "AWAITING_PAYMENT":
+            return Response({"detail": f"Cannot retry order in '{order.status}' status."}, status=status.HTTP_409_CONFLICT)
+        if order.expires_at <= timezone.now():
+            return Response({"detail": "Payment window expired."}, status=status.HTTP_409_CONFLICT)
+        sess = order.checkout_session
+        return Response({
+            "order_number": order.order_number,
+            "checkout_reference": sess.checkout_reference if sess else "",
+            "payment_gateway_session_id": order.payment_gateway_session_id,
+            "expires_at": order.expires_at,
+            "grand_total": str(sess.total_payable_amount if sess else order.grand_total),
+        })
+
+    sess = CheckoutSession.objects.filter(pk=pk, customer=request.user).first()
+    if not sess:
+        return Response({"detail": "Checkout session or order not found."}, status=status.HTTP_404_NOT_FOUND)
+    if sess.status != "AWAITING_PAYMENT" or sess.expires_at <= timezone.now():
+        return Response({"detail": "Payment window closed."}, status=status.HTTP_409_CONFLICT)
+    return Response({
+        "checkout_reference": sess.checkout_reference,
+        "payment_gateway_session_id": sess.payment_gateway_session_id,
+        "expires_at": sess.expires_at,
+        "grand_total": str(sess.total_payable_amount),
+    })
+
+
+@api_view(["POST"])
+@permission_classes([permissions.AllowAny])
+def payment_webhook(request):
+    """POST /api/orders/payments/webhook/ — Idempotent Combined/Single Gateway Webhook."""
+    serializer = WebhookInputSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    data = serializer.validated_data
+    result = services.process_payment_webhook(
+        gateway_event_id=data["gateway_event_id"],
+        event_type=data["event_type"],
+        order_number=data.get("order_number", ""),
+        checkout_reference=data.get("checkout_reference", ""),
+        payment_id=data.get("payment_id", ""),
+        raw_payload=request.data,
+    )
+    return Response(result, status=status.HTTP_200_OK)
+
+
+@api_view(["GET"])
+@permission_classes([IsActiveAndNotRevoked])
+def customer_orders(request):
+    """GET /api/orders/my-orders/ — Customer tracking & invoice links (no warehouse leak)."""
+    orders = (
+        Order.objects.filter(customer=request.user)
+        .select_related("business", "checkout_session", "payout")
+        .prefetch_related("shipments__items__product")
+        .order_by("-created_at")
+    )
+    return Response(CustomerOrderSerializer(orders, many=True).data)
+
+
+@api_view(["GET"])
+@permission_classes([IsActiveAndNotRevoked, IsWarehouseManager])
+def manage_seller_payouts(request):
+    """GET /api/orders/manage/payouts/ — View money transfers credited to this Seller Business."""
+    payouts = (
+        SellerPayout.objects.for_tenant(request.user.business_id)
+        .select_related("business", "order", "checkout_session")
+        .order_by("-created_at")
+    )
+    return Response(SellerPayoutSerializer(payouts[:100], many=True).data)
+
+
+@api_view(["POST"])
+@permission_classes([IsActiveAndNotRevoked])
+def customer_cancel_order(request, pk):
+    """POST /api/orders/my-orders/<pk>/cancel/ — Buyer cancels own order up to PAID."""
+    serializer = CancelOrderInputSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    order = services.cancel_order(request.user, pk, serializer.validated_data["reason"], as_buyer=True)
+    return Response(CustomerOrderSerializer(order).data)
+
+
+@api_view(["GET"])
+@permission_classes([IsActiveAndNotRevoked, HasPickerDuty])
+def picker_pending_queue(request):
+    """GET /api/orders/floor/queue/ — Lists PAID + own PICKING shipments in worker's warehouse."""
+    scope = get_scoped_warehouse_filter(request.user)
+    wh_filter = {"business_id": scope["business_id"]}
+    if "warehouse_id" in scope:
+        wh_filter["assigned_warehouse_id"] = scope["warehouse_id"]
+
+    paid_shipments = FulfillmentShipment.objects.filter(status="PAID", **wh_filter).select_related("order", "assigned_warehouse").prefetch_related("items__product").order_by("created_at")
+    my_active = FulfillmentShipment.objects.filter(status="PICKING", assigned_picker=request.user, **wh_filter).select_related("order", "assigned_warehouse").prefetch_related("pick_tasks__product", "pick_tasks__bin")
+    putbacks = PutBackTask.objects.filter(status=PutBackTask.Status.PENDING_PUTBACK, **({"warehouse_id": scope["warehouse_id"]} if "warehouse_id" in scope else {"business_id": scope["business_id"]})).select_related("product", "source_bin", "shipment")
+
+    return Response({
+        "pending_queue": FloorShipmentSerializer(paid_shipments, many=True).data,
+        "my_active_picking": FloorShipmentSerializer(my_active, many=True).data,
+        "pending_putbacks": PutBackTaskSerializer(putbacks, many=True).data,
+    })
+
+
+@api_view(["POST"])
+@permission_classes([IsActiveAndNotRevoked, HasPickerDuty])
+def claim_shipment(request, pk):
+    """POST /api/orders/floor/shipments/<pk>/claim/ — Claim PAID shipment + Best-Fit bins."""
+    shipment = services.claim_shipment_for_picking(pk, request.user)
+    return Response(FloorShipmentSerializer(shipment).data, status=status.HTTP_200_OK)
+
+
+@api_view(["POST"])
+@permission_classes([IsActiveAndNotRevoked, HasPickerDuty])
+def scan_pack_item(request, pk):
+    """POST /api/orders/floor/shipments/<pk>/scan/ — Verify box barcode & pack."""
+    serializer = ScanItemInputSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    http_code, payload = services.process_picker_barcode_scan(pk, request.user, serializer.validated_data["barcode"])
+    return Response(payload, status=http_code)
+
+
+@api_view(["POST"])
+@permission_classes([IsActiveAndNotRevoked, HasPickerDuty])
+def report_pick_problem(request, pk):
+    """POST /api/orders/floor/shipments/<pk>/problem/ — Flag Broken/Empty -> EXCEPTION_HOLD."""
+    serializer = ReportProblemInputSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    shipment = services.report_pick_problem(
+        pk, request.user, serializer.validated_data["reason_code"], serializer.validated_data.get("notes", "")
+    )
+    return Response(FloorShipmentSerializer(shipment).data)
+
+
+@api_view(["POST"])
+@permission_classes([IsActiveAndNotRevoked, HasPickerDuty])
+def confirm_putback_bin(request, pk):
+    """POST /api/orders/floor/putback/<pk>/confirm/ — Confirm physical shelf return."""
+    serializer = ConfirmPutBackInputSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    pb = services.confirm_putback_to_bin(
+        pk, request.user, serializer.validated_data.get("bin_code", ""), serializer.validated_data["condition"]
+    )
+    return Response(PutBackTaskSerializer(pb).data)
+
+
+@api_view(["POST"])
+@permission_classes([IsActiveAndNotRevoked, HasPickerDuty])
+def mark_shipped(request, pk):
+    """POST /api/orders/floor/shipments/<pk>/ship/ — Transition PACKED -> SHIPPED."""
+    scope = get_scoped_warehouse_filter(request.user)
+    filters = {"id": pk, "business_id": scope["business_id"]}
+    if "warehouse_id" in scope:
+        filters["assigned_warehouse_id"] = scope["warehouse_id"]
+    with transaction.atomic():
+        s = lock_rows(FulfillmentShipment.objects.select_related("order")).filter(**filters).first()
+        if not s or not s.can_transition_to("SHIPPED"):
+            raise ConflictError("Shipment must be PACKED before marking SHIPPED.")
+        s.status = "SHIPPED"
+        s.shipped_at = timezone.now()
+        s.save(update_fields=["status", "shipped_at", "updated_at"])
+        derive_and_save_order_status(s.order)
+    return Response(FloorShipmentSerializer(s).data)
+
+
+@api_view(["POST"])
+@permission_classes([IsActiveAndNotRevoked, IsSupervisorOrManager])
+def mark_delivered(request, pk):
+    """POST /api/orders/manage/shipments/<pk>/deliver/ — Transition SHIPPED -> DELIVERED."""
+    scope = get_scoped_warehouse_filter(request.user)
+    filters = {"id": pk, "business_id": scope["business_id"]}
+    if "warehouse_id" in scope:
+        filters["assigned_warehouse_id"] = scope["warehouse_id"]
+    with transaction.atomic():
+        s = lock_rows(FulfillmentShipment.objects.select_related("order")).filter(**filters).first()
+        if not s or not s.can_transition_to("DELIVERED"):
+            raise ConflictError("Shipment must be SHIPPED before marking DELIVERED.")
+        s.status = "DELIVERED"
+        s.delivered_at = timezone.now()
+        s.save(update_fields=["status", "delivered_at", "updated_at"])
+        derive_and_save_order_status(s.order)
+    return Response(FloorShipmentSerializer(s).data)
+
+
+@api_view(["GET"])
+@permission_classes([IsActiveAndNotRevoked, IsSupervisorOrManager])
+def manage_shipments_list(request):
+    """GET /api/orders/manage/shipments/ — Manager/Supervisor operational order monitor."""
+    scope = get_scoped_warehouse_filter(request.user)
+    filters = {"business_id": scope["business_id"]}
+    if "warehouse_id" in scope:
+        filters["assigned_warehouse_id"] = scope["warehouse_id"]
+    if request.query_params.get("status"):
+        filters["status"] = request.query_params["status"]
+
+    shipments = FulfillmentShipment.objects.filter(**filters).select_related("order", "assigned_warehouse", "assigned_picker").prefetch_related("items__product", "pick_tasks__bin").order_by("-created_at")
+    return Response(FloorShipmentSerializer(shipments[:100], many=True).data)
+
+
+@api_view(["POST"])
+@permission_classes([IsActiveAndNotRevoked, IsSupervisorOrManager])
+def resolve_exception_repick(request, pk):
+    """POST /api/orders/manage/shipments/<pk>/repick/ — Reset EXCEPTION_HOLD -> PAID for another bin."""
+    scope = get_scoped_warehouse_filter(request.user)
+    filters = {"id": pk, "business_id": scope["business_id"], "status": "EXCEPTION_HOLD"}
+    if "warehouse_id" in scope:
+        filters["assigned_warehouse_id"] = scope["warehouse_id"]
+    with transaction.atomic():
+        s = lock_rows(FulfillmentShipment.objects.select_related("order")).filter(**filters).first()
+        if not s:
+            raise ConflictError("Shipment not in EXCEPTION_HOLD.")
+        s.pick_tasks.all().delete()
+        s.status = "PAID"
+        s.assigned_picker = None
+        s.claimed_at = None
+        s.exception_reason = ""
+        s.save()
+        derive_and_save_order_status(s.order)
+    return Response(FloorShipmentSerializer(s).data)
+
+
+@api_view(["POST"])
+@permission_classes([IsActiveAndNotRevoked, IsWarehouseManager])
+def manager_cancel_order(request, pk):
+    """POST /api/orders/manage/orders/<pk>/cancel/ — Manager/Admin force-cancel unshipped order."""
+    serializer = CancelOrderInputSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    order = services.cancel_order(
+        request.user,
+        pk,
+        serializer.validated_data["reason"],
+        stock_action=serializer.validated_data["stock_action"],
+        as_buyer=False,
+    )
+    return Response(CustomerOrderSerializer(order).data)

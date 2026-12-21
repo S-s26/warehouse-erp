@@ -1,241 +1,255 @@
 """
-users/tests.py — Tests for the Users App
-
-HOW DJANGO TESTS WORK:
-- Each test method runs in its OWN database transaction that gets rolled back.
-- This means each test starts with a CLEAN database — no leftover data.
-- We use Django REST Framework's APIClient to simulate HTTP requests.
+users/tests.py — Suite A: Multi-Tenancy, Onboarding, Auth Lockout & RBAC + Token Revocation.
 """
 
-from django.test import TestCase
-from rest_framework.test import APIClient
+from django.test import TransactionTestCase
+from django.utils import timezone
 from rest_framework import status
-from .models import CustomUser, CustomerProfile, Address
+from rest_framework.test import APIClient
+
+from erp_core.redis_clients import _memory_page, _memory_stock
+from inventory.models import BinLocation, StaffWarehouseAssignment, Warehouse
+from .models import Address, Business, CustomerProfile, CustomUser
 
 
-class UserRegistrationTests(TestCase):
-    """Tests for the POST /api/users/register/ endpoint."""
-
-    def setUp(self):
-        """This runs before EVERY test method."""
-        self.client = APIClient()
-        self.register_url = '/api/users/register/'
-
-    def test_register_success(self):
-        """A valid registration should return 201 Created."""
-        data = {
-            'username': 'testuser',
-            'email': 'test@example.com',
-            'password': 'StrongPass123!',
-            'password2': 'StrongPass123!',
-            'first_name': 'Test',
-            'last_name': 'User',
-            'role': 'CUSTOMER',
-        }
-        response = self.client.post(self.register_url, data, format='json')
-        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
-        # Verify user was created in the database
-        self.assertTrue(CustomUser.objects.filter(username='testuser').exists())
-
-    def test_register_password_mismatch(self):
-        """Mismatched passwords should return 400."""
-        data = {
-            'username': 'testuser',
-            'email': 'test@example.com',
-            'password': 'StrongPass123!',
-            'password2': 'DifferentPass456!',
-        }
-        response = self.client.post(self.register_url, data, format='json')
-        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
-
-    def test_register_duplicate_email(self):
-        """Duplicate email should return 400."""
-        CustomUser.objects.create_user(
-            username='existing', email='test@example.com', password='pass123'
-        )
-        data = {
-            'username': 'newuser',
-            'email': 'test@example.com',
-            'password': 'StrongPass123!',
-            'password2': 'StrongPass123!',
-        }
-        response = self.client.post(self.register_url, data, format='json')
-        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
-
-    def test_register_missing_fields(self):
-        """Missing required fields should return 400."""
-        data = {'username': 'testuser'}  # Missing email, password, etc.
-        response = self.client.post(self.register_url, data, format='json')
-        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
-
-
-class UserLoginTests(TestCase):
-    """Tests for the POST /api/users/login/ endpoint."""
+class UserAndRBACSuiteATests(TransactionTestCase):
+    """Suite A tests using real DB transactions so transaction.on_commit() fires."""
 
     def setUp(self):
+        _memory_stock.clear_all()
+        _memory_page.clear_all()
         self.client = APIClient()
-        self.login_url = '/api/users/login/'
-        self.user = CustomUser.objects.create_user(
-            username='testuser',
-            email='test@example.com',
-            password='StrongPass123!',
-            role='CUSTOMER',
+
+    def test_business_onboarding_and_customer_optional_tax_id(self):
+        # 1. Onboard Business + Admin
+        resp = self.client.post(
+            "/api/users/register-business/",
+            {
+                "business_name": "Acme Retail Pvt Ltd",
+                "slug": "acme-retail",
+                "gstin": "07AABCA1234E1Z5",
+                "registered_state": "Delhi",
+                "registered_address": "Connaught Place, New Delhi",
+                "username": "acme_admin",
+                "email": "admin@acme.in",
+                "password": "Password123!",
+            },
+            format="json",
+        )
+        self.assertEqual(resp.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(resp.data["user"]["role"], "BUSINESS_ADMIN")
+        self.assertTrue(Business.objects.filter(slug="acme-retail").exists())
+
+        # Public listing shows active businesses
+        pub = self.client.get("/api/users/businesses/")
+        self.assertEqual(pub.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(pub.data), 1)
+        self.assertEqual(pub.data[0]["name"], "Acme Retail Pvt Ltd")
+
+        # 2. Register normal B2C customer without tax_id
+        c1 = self.client.post(
+            "/api/users/register/",
+            {
+                "username": "rahul_b2c",
+                "email": "rahul@example.com",
+                "password": "Password123!",
+                "password2": "Password123!",
+                "first_name": "Rahul",
+                "account_type": "PERSONAL",
+            },
+            format="json",
+        )
+        self.assertEqual(c1.status_code, status.HTTP_201_CREATED)
+        self.assertIsNone(c1.data["user"]["customer_profile"]["tax_id"])
+
+        # 3. Register B2B customer with tax_id
+        c2 = self.client.post(
+            "/api/users/register/",
+            {
+                "username": "metro_b2b",
+                "email": "buyer@metro.in",
+                "password": "Password123!",
+                "password2": "Password123!",
+                "account_type": "BUSINESS",
+                "company_name": "Metro Traders",
+                "tax_id": "27AABCM9999F1Z2",
+            },
+            format="json",
+        )
+        self.assertEqual(c2.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(c2.data["user"]["customer_profile"]["tax_id"], "27AABCM9999F1Z2")
+
+    def test_brute_force_5_attempts_lockout(self):
+        self.client.post(
+            "/api/users/register/",
+            {
+                "username": "locked_user",
+                "email": "locked@example.com",
+                "password": "RightPassword1!",
+                "password2": "RightPassword1!",
+            },
+            format="json",
         )
 
-    def test_login_success(self):
-        """Valid credentials should return JWT tokens."""
-        data = {'username': 'testuser', 'password': 'StrongPass123!'}
-        response = self.client.post(self.login_url, data, format='json')
-        self.assertEqual(response.status_code, status.HTTP_200_OK)
-        self.assertIn('access', response.data)
-        self.assertIn('refresh', response.data)
-        self.assertEqual(response.data['role'], 'CUSTOMER')
+        # Fail 4 times -> 401
+        for _ in range(4):
+            bad = self.client.post(
+                "/api/users/login/",
+                {"username": "locked_user", "password": "WrongPassword!"},
+                format="json",
+            )
+            self.assertEqual(bad.status_code, status.HTTP_401_UNAUTHORIZED)
 
-    def test_login_wrong_password(self):
-        """Wrong password should return 401."""
-        data = {'username': 'testuser', 'password': 'WrongPassword!'}
-        response = self.client.post(self.login_url, data, format='json')
-        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+        # 5th failure locks account -> 423 Locked
+        fifth = self.client.post(
+            "/api/users/login/",
+            {"username": "locked_user", "password": "WrongPassword!"},
+            format="json",
+        )
+        self.assertEqual(fifth.status_code, status.HTTP_423_LOCKED)
 
-    def test_login_missing_fields(self):
-        """Missing fields should return 400."""
-        response = self.client.post(self.login_url, {}, format='json')
-        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        # Correct password immediately after is still blocked until lockout expires
+        blocked_right = self.client.post(
+            "/api/users/login/",
+            {"username": "locked_user", "password": "RightPassword1!"},
+            format="json",
+        )
+        self.assertEqual(blocked_right.status_code, status.HTTP_423_LOCKED)
 
+    def test_multi_tenant_isolation_between_businesses(self):
+        biz_a = Business.objects.create(name="Biz A", slug="biz-a", registered_state="Delhi")
+        biz_b = Business.objects.create(name="Biz B", slug="biz-b", registered_state="Maharashtra")
 
-class UserProfileTests(TestCase):
-    """Tests for the GET/PUT /api/users/profile/ endpoint."""
+        admin_a = CustomUser.objects.create_user(
+            username="admin_a", email="a@a.com", password="Pass123!", role="BUSINESS_ADMIN", business=biz_a
+        )
+        admin_b = CustomUser.objects.create_user(
+            username="admin_b", email="b@b.com", password="Pass123!", role="BUSINESS_ADMIN", business=biz_b
+        )
+        wh_a = Warehouse.objects.create(
+            business=biz_a, name="Delhi Hub", code="DEL_HUB", address="Okhla", city="New Delhi", state="Delhi", pincode="110020"
+        )
+        BinLocation.objects.create(business=biz_a, warehouse=wh_a, aisle="A1", rack="01", bin_number="01")
 
-    def setUp(self):
-        self.client = APIClient()
-        self.profile_url = '/api/users/profile/'
-        self.user = CustomUser.objects.create_user(
-            username='testuser',
-            email='test@example.com',
-            password='StrongPass123!',
-            role='CUSTOMER',
-            first_name='Test',
-            last_name='User',
+        self.client.force_authenticate(user=admin_b)
+        self.assertEqual(self.client.get("/api/inventory/warehouses/").data, [])
+        self.assertEqual(self.client.get(f"/api/inventory/warehouses/{wh_a.id}/").status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(self.client.get("/api/inventory/bins/").data, [])
+
+        self.client.force_authenticate(user=admin_a)
+        self.assertEqual(len(self.client.get("/api/inventory/warehouses/").data), 1)
+        self.assertEqual(len(self.client.get("/api/inventory/bins/").data), 1)
+
+    def test_floor_duty_rbac_and_instant_token_revocation(self):
+        biz = Business.objects.create(name="FastShip", slug="fastship", registered_state="Delhi")
+        admin = CustomUser.objects.create_user(
+            username="fs_admin", email="admin@fs.com", password="Pass123!", role="BUSINESS_ADMIN", business=biz
+        )
+        wh = Warehouse.objects.create(
+            business=biz, name="Hub 1", code="HUB_1", address="Addr", city="Delhi", state="Delhi", pincode="110001"
         )
 
-    def test_profile_unauthenticated(self):
-        """Unauthenticated requests should return 401."""
-        response = self.client.get(self.profile_url)
-        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
-
-    def test_profile_get(self):
-        """Authenticated user should see their own profile."""
-        self.client.force_authenticate(user=self.user)
-        response = self.client.get(self.profile_url)
-        self.assertEqual(response.status_code, status.HTTP_200_OK)
-        self.assertEqual(response.data['username'], 'testuser')
-
-    def test_profile_update(self):
-        """User should be able to update first_name and last_name."""
-        self.client.force_authenticate(user=self.user)
-        response = self.client.put(
-            self.profile_url,
-            {'first_name': 'Updated'},
-            format='json',
+        # Admin hires worker as RECEIVER
+        self.client.force_authenticate(user=admin)
+        staff_resp = self.client.post(
+            "/api/users/staff/",
+            {
+                "username": "raju_worker",
+                "email": "raju@fs.com",
+                "password": "WorkerPass1!",
+                "role": "WORKER",
+                "warehouse_id": wh.id,
+                "worker_duty": "RECEIVER",
+            },
+            format="json",
         )
-        self.assertEqual(response.status_code, status.HTTP_200_OK)
-        self.user.refresh_from_db()
-        self.assertEqual(self.user.first_name, 'Updated')
+        self.assertEqual(staff_resp.status_code, status.HTTP_201_CREATED)
+        raju_id = staff_resp.data["id"]
 
-
-class AddressTests(TestCase):
-    """Tests for the /api/users/addresses/ endpoints."""
-
-    def setUp(self):
-        self.client = APIClient()
-        self.list_url = '/api/users/addresses/'
-        self.user = CustomUser.objects.create_user(
-            username='testuser', email='test@example.com', password='pass123',
-            role='CUSTOMER',
+        # Log in as Raju to get real JWT Bearer token
+        login_resp = self.client.post(
+            "/api/users/login/",
+            {"username": "raju_worker", "password": "WorkerPass1!"},
+            format="json",
         )
-        self.other_user = CustomUser.objects.create_user(
-            username='other', email='other@example.com', password='pass123',
-            role='CUSTOMER',
+        self.assertEqual(login_resp.status_code, status.HTTP_200_OK)
+        raju_access = login_resp.data["access"]
+
+        worker_client = APIClient()
+        worker_client.credentials(HTTP_AUTHORIZATION=f"Bearer {raju_access}")
+
+        # Receiver CAN hit putaway queue, CANNOT hit picker queue
+        self.assertEqual(worker_client.get("/api/inventory/putaway/queue/").status_code, status.HTTP_200_OK)
+        self.assertEqual(worker_client.get("/api/orders/floor/queue/").status_code, status.HTTP_403_FORBIDDEN)
+
+        # Admin deactivates Raju -> Redis revocation immediately rejects Raju's live JWT
+        self.client.force_authenticate(user=admin)
+        deact = self.client.patch(f"/api/users/staff/{raju_id}/", {"is_active": False}, format="json")
+        self.assertEqual(deact.status_code, status.HTTP_200_OK)
+        self.assertFalse(deact.data["is_active"])
+
+        # Existing JWT must immediately fail with 403/401 even before expiry
+        rejected = worker_client.get("/api/inventory/putaway/queue/")
+        self.assertIn(rejected.status_code, (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN))
+
+        # Admin reactivates Raju -> Redis revocation cleared and worker can access API again!
+        react = self.client.patch(f"/api/users/staff/{raju_id}/", {"is_active": True}, format="json")
+        self.assertEqual(react.status_code, status.HTTP_200_OK)
+        self.assertTrue(react.data["is_active"])
+        self.assertEqual(worker_client.get("/api/inventory/putaway/queue/").status_code, status.HTTP_200_OK)
+
+    def test_customer_address_pincode_validation_and_default_switch(self):
+        cust = CustomUser.objects.create_user(
+            username="addr_cust", email="ac@ex.com", password="Pass123!", role="CUSTOMER"
         )
-        self.client.force_authenticate(user=self.user)
+        CustomerProfile.objects.create(user=cust)
+        self.client.force_authenticate(user=cust)
 
-    def test_create_address(self):
-        """User should be able to create an address."""
-        data = {
-            'address_type': 'SHIPPING',
-            'street': '123 Main St',
-            'city': 'Mumbai',
-            'state': 'Maharashtra',
-            'zip_code': '400001',
-            'country': 'India',
-        }
-        response = self.client.post(self.list_url, data, format='json')
-        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
-        # Verify the address belongs to the logged-in user
-        address = Address.objects.first()
-        self.assertEqual(address.user, self.user)
-
-    def test_list_own_addresses(self):
-        """User should only see their own addresses."""
-        Address.objects.create(
-            user=self.user, address_type='SHIPPING', street='My St',
-            city='C', state='S', zip_code='1', country='India'
+        bad_pin = self.client.post(
+            "/api/users/addresses/",
+            {
+                "label": "Home",
+                "recipient_name": "Aman",
+                "phone": "9999999999",
+                "street": "Main St",
+                "city": "Delhi",
+                "state": "Delhi",
+                "pincode": "1100",
+                "is_default": True,
+            },
+            format="json",
         )
-        Address.objects.create(
-            user=self.other_user, address_type='BILLING', street='Other St',
-            city='C', state='S', zip_code='2', country='India'
+        self.assertEqual(bad_pin.status_code, status.HTTP_400_BAD_REQUEST)
+
+        a1 = self.client.post(
+            "/api/users/addresses/",
+            {
+                "label": "Home",
+                "recipient_name": "Aman",
+                "phone": "9999999999",
+                "street": "Main St",
+                "city": "Delhi",
+                "state": "Delhi",
+                "pincode": "110001",
+                "is_default": True,
+            },
+            format="json",
         )
-        response = self.client.get(self.list_url)
-        self.assertEqual(response.status_code, status.HTTP_200_OK)
-        self.assertEqual(len(response.data), 1)  # Only own address
-
-    def test_cannot_access_other_users_address(self):
-        """User should not be able to view another user's address."""
-        other_address = Address.objects.create(
-            user=self.other_user, address_type='BILLING', street='Other St',
-            city='C', state='S', zip_code='2', country='India'
+        a2 = self.client.post(
+            "/api/users/addresses/",
+            {
+                "label": "Office",
+                "recipient_name": "Aman",
+                "phone": "9999999999",
+                "street": "Work Rd",
+                "city": "Delhi",
+                "state": "Delhi",
+                "pincode": "110002",
+                "is_default": True,
+            },
+            format="json",
         )
-        url = f'/api/users/addresses/{other_address.id}/'
-        response = self.client.get(url)
-        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
-
-    def test_delete_own_address(self):
-        """User should be able to delete their own address."""
-        address = Address.objects.create(
-            user=self.user, address_type='SHIPPING', street='My St',
-            city='C', state='S', zip_code='1', country='India'
-        )
-        url = f'/api/users/addresses/{address.id}/'
-        response = self.client.delete(url)
-        self.assertEqual(response.status_code, status.HTTP_204_NO_CONTENT)
-        self.assertFalse(Address.objects.filter(id=address.id).exists())
-
-
-class CustomerProfileTests(TestCase):
-    """Tests for the /api/users/customer-profiles/ endpoints."""
-
-    def setUp(self):
-        self.client = APIClient()
-        self.list_url = '/api/users/customer-profiles/'
-        self.user = CustomUser.objects.create_user(
-            username='testuser', email='test@example.com', password='pass123',
-            role='CUSTOMER',
-        )
-        self.client.force_authenticate(user=self.user)
-
-    def test_create_customer_profile(self):
-        """User should be able to create a customer profile."""
-        data = {
-            'phone_number': '+91 9876543210',
-            'tax_id': 'GST123456',
-            'company_name': 'Test Corp',
-        }
-        response = self.client.post(self.list_url, data, format='json')
-        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
-
-    def test_cannot_create_duplicate_profile(self):
-        """User should not be able to create two profiles."""
-        CustomerProfile.objects.create(user=self.user, phone_number='123')
-        data = {'phone_number': '456'}
-        response = self.client.post(self.list_url, data, format='json')
-        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(a1.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(a2.status_code, status.HTTP_201_CREATED)
+        self.assertFalse(Address.objects.get(id=a1.data["id"]).is_default)
+        self.assertTrue(Address.objects.get(id=a2.data["id"]).is_default)

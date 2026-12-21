@@ -1,31 +1,32 @@
 from django.contrib import admin
 from django.contrib.auth.admin import UserAdmin
-from .models import CustomUser, CustomerProfile, Address
+from .models import Address, Business, CustomerProfile, CustomUser
 
-# We customize the Django admin interface for the CustomUser model.
+
+@admin.register(Business)
+class BusinessAdmin(admin.ModelAdmin):
+    list_display = ("name", "slug", "gstin", "registered_state", "is_active", "created_at")
+    list_filter = ("is_active", "registered_state")
+    search_fields = ("name", "slug", "gstin")
+
+
+@admin.register(CustomUser)
 class CustomUserAdmin(UserAdmin):
-    """
-    Extends the built-in UserAdmin to display our custom fields like 'role'.
-    """
-    # model specifies the model this admin class is for
-    model = CustomUser
-    
-    # list_display controls which columns are shown on the list page
-    list_display = ['username', 'email', 'first_name', 'last_name', 'role', 'is_staff']
-    
-    # list_filter adds a sidebar filter
-    list_filter = ['role', 'is_staff', 'is_active']
-    
-    # fieldsets controls the layout of the "edit" and "add" forms.
-    # We add our custom 'role' field to the standard UserAdmin fieldsets.
+    list_display = ("username", "email", "role", "business", "is_active")
+    list_filter = ("role", "is_active", "business")
     fieldsets = UserAdmin.fieldsets + (
-        ('Custom Info', {'fields': ('role',)}),
-    )
-    add_fieldsets = UserAdmin.add_fieldsets + (
-        ('Custom Info', {'fields': ('role',)}),
+        ("ERP Role & Tenant", {"fields": ("role", "business", "failed_login_count", "locked_until")}),
     )
 
-# Registering models with the admin site so they can be managed via the /admin/ UI.
-admin.site.register(CustomUser, CustomUserAdmin)
-admin.site.register(CustomerProfile)
-admin.site.register(Address)
+
+@admin.register(CustomerProfile)
+class CustomerProfileAdmin(admin.ModelAdmin):
+    list_display = ("user", "account_type", "company_name", "tax_id", "phone_number")
+    search_fields = ("user__username", "user__email", "tax_id", "company_name")
+
+
+@admin.register(Address)
+class AddressAdmin(admin.ModelAdmin):
+    list_display = ("user", "label", "address_type", "city", "state", "pincode", "is_default")
+    list_filter = ("address_type", "state")
+    search_fields = ("user__username", "pincode", "city")
